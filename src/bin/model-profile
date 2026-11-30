@@ -90,21 +90,43 @@ PROMPT_START_COMMAND = (
 REVIEW_GATE_COMMAND = (
     'python3 -I "$HOME/.claude/bin/model-profile" review-gate 2>/dev/null || true'
 )
+PLAN_GATE_TOOL_MATCHER = "Edit|Write|MultiEdit|NotebookEdit"
+PLAN_GATE_COMMAND = (
+    'python3 -I "$HOME/.claude/bin/model-profile" plan-gate 2>/dev/null || true'
+)
 # Not a routing hook: shareable builds keep updating while routing is off. It returns at once;
 # the daily check runs detached. Registered by the installer, removed on uninstall.
 AUTO_UPDATE_COMMAND = (
     'python3 -I "$HOME/.claude/bin/model-profile" auto-update 2>/dev/null || true'
 )
+# Says routing is off after a model choice. Not a routing hook: auto-off removes every routing
+# hook, so this one is registered at that moment and removed again by `on`, `off` and uninstall.
+OFF_NOTICE_COMMAND = (
+    'python3 -I "$HOME/.claude/bin/model-profile" off-notice 2>/dev/null || true'
+)
+OFF_NOTICE_EVENTS = ("SessionStart", "UserPromptSubmit")
+OFF_NOTICE_COMMANDS = frozenset({OFF_NOTICE_COMMAND})
 UPDATE_HOOK_EVENT = "SessionStart"
 UPDATE_COMMANDS = frozenset({AUTO_UPDATE_COMMAND})
 ROUTING_HOOKS: dict[str, tuple[str, ...]] = {
     "PostModelSwitch": (SYNC_COMMAND,),
+    "PreToolUse": (PLAN_GATE_COMMAND,),
     "SessionStart": (SYNC_COMMAND, CONTEXT_COMMAND),
     "UserPromptSubmit": (PROMPT_START_COMMAND,),
     "Stop": (REVIEW_GATE_COMMAND,),
 }
+# hooks that only apply to some tools
+HOOK_MATCHERS: dict[str, str] = {PLAN_GATE_COMMAND: PLAN_GATE_TOOL_MATCHER}
 ROUTING_COMMANDS = frozenset(c for commands in ROUTING_HOOKS.values() for c in commands)
 KNOWN_COMMANDS = ROUTING_COMMANDS | LEGACY_COMMANDS
+# Said when routing went off because a model was chosen with /model: from then on nothing plans,
+# designs tests or reviews, and nobody had been told.
+ROUTING_OFF_NOTICE = (
+    "Claude Model Profile: routing is OFF because a model was chosen with /model. No Opus plan, "
+    "test design or review is enforced until you type /model-profile on."
+)
+AUTO_OFF_REASON = "model_changed"
+HISTORY_TAIL_BYTES = 4096
 STANDARDS_FILE = PROFILE_DIR / "standards" / "standards.md"
 STANDARDS_MAX_CHARS = 4000
 HOOK_TIMEOUT_SECONDS = 10
@@ -209,6 +231,7 @@ GIT_TIMEOUT_SECONDS = 5
 # no repo-configured programs may run from an automatic hook (fsmonitor, external diff, pager)
 GIT_SAFE_OPTIONS = (
     "--no-pager",
+    "--literal-pathspecs",
     "-c",
     "core.fsmonitor=false",
     "-c",
@@ -224,7 +247,7 @@ HASH_MAX_BYTES = 2 * 1024 * 1024
 NUMSTAT_MAX_PATHS = 200
 LINE_COUNT_CAP = 100_000
 TRANSCRIPT_LINE_MAX_CHARS = 4 * 1024 * 1024
-MAX_REVIEW_BLOCKS_PER_TASK = 2
+MAX_REVIEW_BLOCKS_PER_TASK = 3
 DEEP_REVIEW_MIN_LINES = 150
 DEEP_REVIEW_MIN_FILES = 8
 RISKY_PATH_PATTERN = re.compile(
@@ -235,13 +258,62 @@ RISKY_PATH_PATTERN = re.compile(
 STANDARD_REVIEWER = "code-reviewer"
 DEEP_REVIEWER = "deep-reasoner"
 REVIEWER_AGENTS = frozenset({STANDARD_REVIEWER, DEEP_REVIEWER})
+# An Opus plan must exist before the first code edit of a task: the routing-planner agent, an earlier
+# deep-reasoner analysis, or a plan the user approved in plan mode.
+PLANNER_AGENT = "routing-planner"
+PLANNER_AGENTS = frozenset({PLANNER_AGENT, DEEP_REVIEWER})
+TEST_DESIGNER_AGENT = "routing-test-designer"
+EXIT_PLAN_TOOL = "ExitPlanMode"
+PRE_TOOL_USE_EVENT = "PreToolUse"
+PLAN_GATE_MAX_DENIALS = 3
+TEST_PATH_PATTERN = re.compile(
+    r"(^|/)(tests?|__tests__|specs?)/|(^|/)test_[^/]*$|[._-](test|spec)s?\.[A-Za-z0-9]+$|_test\.",
+    re.IGNORECASE,
+)
+TEST_DESIGN_INSTRUCTION = (
+    "No Opus test design was seen for this change. Call the routing-test-designer agent with the task "
+    "goal and the changed files; it lists every scenario that needs a test. Write one test per "
+    "scenario, run them all, and say which scenarios you could not test."
+)
+PLAN_REQUIRED_REASON = (
+    "Model routing plan gate: no code is edited before an Opus plan exists. Call the routing-planner "
+    "agent now with the task goal, the files you expect to change and any constraints. For a "
+    "small change it returns a short plan. Follow it, then repeat this edit. A plan you "
+    "approved in plan mode also counts. If you are a subagent and cannot call agents, stop "
+    "and report that a plan is needed."
+)
+PLAN_GAVE_UP_NOTICE = (
+    f"Claude Model Profile: the plan gate refused this task's edits {PLAN_GATE_MAX_DENIALS} times "
+    "and then let work continue. Treat this task as having no Opus plan."
+)
+SESSION_LOCK_SUFFIX = ".lock"
+PLAN_DENIED_BATCHES_KEPT = 8
+# Claude Code's own data (memory notes, plan files, task lists) is never project work
+CLAUDE_DATA_DIRS = (
+    "projects",
+    "plans",
+    "todos",
+    "tasks",
+    "shell-snapshots",
+    "debug",
+    "ide",
+)
+COUNTED_FILE_MAX_BYTES = 8 * 1024 * 1024
+VERDICT_REQUEST = "The review counts only if it ends with `VERDICT: APPROVE` or `VERDICT: CHANGES REQUIRED`."
 SCENARIO_REVIEW_NOTE = (
     "normal path, boundaries, invalid input, failures, concurrency, security, backward "
-    "compatibility, regressions; include the test results in your brief and add a test for "
-    "every NO TEST scenario the reviewer marks as a major finding"
+    "compatibility, regressions; put the test results and the routing-test-designer's scenario table "
+    "in your brief, and add a test for every NO TEST scenario the reviewer marks as a major "
+    "finding"
 )
 FILE_EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
+# Throwaway files (scratch scripts) live in temp folders; edits there never need a review unless
+# a git repository tracks them (a worktree under /tmp is real work). Tests point this elsewhere.
+SCRATCH_ROOTS_ENV = "CLAUDE_MODEL_PROFILE_SCRATCH_ROOTS"
+DEFAULT_SCRATCH_ROOTS = ("/tmp", "/private/tmp", "/var/folders", "/private/var/folders")
 CHANGES_REQUIRED_MARKER = "VERDICT: CHANGES REQUIRED"
+APPROVE_MARKER = "VERDICT: APPROVE"
+DESIGN_MARKER = "SCENARIOS:"
 # the transcript of a long session can be over a gigabyte; a task is only its tail
 TURN_TAIL_START_BYTES = 2 * 1024 * 1024
 TURN_TAIL_GROWTH = 4
@@ -312,8 +384,12 @@ VERIFY_COMMAND_PATTERN = re.compile(
     re.IGNORECASE,
 )
 DOC_ONLY_PATH_PATTERN = re.compile(
-    r"(\.(md|mdx|markdown|txt|rst|adoc|png|jpe?g|gif|svg|webp|ico|pdf)$|"
-    r"(^|/)(LICENSE|NOTICE|AUTHORS|CHANGELOG)[^/]*$)",
+    # never a file under requirements/; then documents, notes and assets by extension, plain text
+    # except the files that decide what is installed or built, and the usual licence files
+    r"^(?!(?:.*/)?requirements/).*?("
+    r"\.(md|mdx|markdown|rst|adoc|png|jpe?g|gif|svg|webp|ico|pdf)$|"
+    r"(^|/)(?![^/]*(?:requirements|constraints)|cmakelists)[^/]*\.txt$|"
+    r"(^|/)(LICENSE|NOTICE|AUTHORS|CHANGELOG)(\.(md|mdx|markdown|rst|adoc|txt|mit|apache|bsd))?$)",
     re.IGNORECASE,
 )
 GENERIC_SECRET_KIND = "hard-coded credential"
@@ -396,6 +472,8 @@ USAGE = (
     "  model-profile context    used by the Claude Code hook: adds your routing standards to each new conversation\n"
     "  model-profile prompt-start used by the Claude Code hook: auto-off, review snapshot, effort triage\n"
     "  model-profile review-gate  used by the Claude Code hook: requires an Opus review of changed files\n"
+    "  model-profile plan-gate  used by the Claude Code hook: no code edit before an Opus plan\n"
+    "  model-profile off-notice  used by the Claude Code hook: says routing is off after a model choice\n"
     "  model-profile statusline used by the Claude Code status line: prints a [ROUTING:ON|OFF] tag\n"
     "  model-profile update     install the latest signed release now\n"
     "  model-profile update-check  say whether a newer release exists\n"
@@ -655,13 +733,39 @@ def _hooks_section(settings: JsonObject) -> JsonObject:
     return hooks
 
 
+def _without_commands_in_wrong_group(
+    groups: list[Any], command: str, matcher: str
+) -> list[Any]:
+    """Groups with `command` removed from any group whose matcher is not `matcher`."""
+    kept: list[Any] = []
+    for group in groups:
+        if _group_has_command(group, command) and group.get("matcher") != matcher:
+            remaining = [
+                hook
+                for hook in group["hooks"]
+                if not (isinstance(hook, dict) and hook.get("command") == command)
+            ]
+            if remaining:
+                kept.append({**group, "hooks": remaining})
+        else:
+            kept.append(group)
+    return kept
+
+
 def routing_hooks_installed(settings: JsonObject) -> bool:
     try:
         hooks = _hooks_section(settings)
     except ProfileError:
         return False
     return all(
-        any(_group_has_command(group, command) for group in hooks.get(event, []))
+        any(
+            _group_has_command(group, command)
+            and (
+                command not in HOOK_MATCHERS
+                or group.get("matcher") == HOOK_MATCHERS[command]
+            )
+            for group in hooks.get(event, [])
+        )
         for event, commands in ROUTING_HOOKS.items()
         for command in commands
     )
@@ -679,9 +783,22 @@ def add_routing_hooks(settings: JsonObject) -> JsonObject:
     for event, commands in ROUTING_HOOKS.items():
         groups = hooks.setdefault(event, [])
         for command in commands:
+            if command in HOOK_MATCHERS:
+                # a copy sitting in a group for other tools would never fire: put it back
+                groups[:] = [
+                    group
+                    for group in _without_commands_in_wrong_group(
+                        groups, command, HOOK_MATCHERS[command]
+                    )
+                ]
             if not any(_group_has_command(group, command) for group in groups):
                 groups.append(
                     {
+                        **(
+                            {"matcher": HOOK_MATCHERS[command]}
+                            if command in HOOK_MATCHERS
+                            else {}
+                        ),
                         "hooks": [
                             {
                                 "type": "command",
@@ -690,7 +807,7 @@ def add_routing_hooks(settings: JsonObject) -> JsonObject:
                                     command, HOOK_TIMEOUT_SECONDS
                                 ),
                             }
-                        ]
+                        ],
                     }
                 )
     return {**settings, "hooks": hooks}
@@ -870,7 +987,10 @@ def enable() -> None:
         )
         write_json_atomic(STATE_FILE, state.to_json())
         write_settings_checked(
-            add_routing_hooks({**settings, **PROFILE_SETTINGS}), signature
+            add_routing_hooks(
+                with_off_notice_hook({**settings, **PROFILE_SETTINGS}, False)
+            ),
+            signature,
         )
     except BaseException:
         rollback_enable(installed, created_agents_dir, skills, created_skills_dir)
@@ -911,7 +1031,29 @@ def remove_installed_agents(state: ProfileState) -> None:
         remove_empty_agents_dir()
 
 
-def disable() -> None:
+def with_off_notice_hook(settings: JsonObject, wanted: bool) -> JsonObject:
+    """Settings with the routing-off notice hook registered (or removed); unchanged if so."""
+    without = remove_routing_hooks(settings, OFF_NOTICE_COMMANDS)
+    if not wanted:
+        return without
+    hooks = copy.deepcopy(_hooks_section(without))
+    for event in OFF_NOTICE_EVENTS:
+        hooks.setdefault(event, []).append(
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": OFF_NOTICE_COMMAND,
+                        "timeout": HOOK_TIMEOUT_SECONDS,
+                    }
+                ]
+            }
+        )
+    return {**without, "hooks": hooks}
+
+
+def disable(announce: bool = False) -> None:
+    """Switch routing off. `announce` (an automatic off) leaves the notice hook in place."""
     if not is_active():
         raise ProfileError("already OFF.")
 
@@ -921,7 +1063,7 @@ def disable() -> None:
     restored, kept_user_keys = restore_owned_settings(settings, state.previous_settings)
     for key in kept_user_keys:
         warn(f"`{key}` was changed while the profile was ON; keeping your value")
-    restored = remove_routing_hooks(restored)
+    restored = with_off_notice_hook(remove_routing_hooks(restored), announce)
     if restored != settings:
         write_settings_checked(restored, signature)
 
@@ -1047,7 +1189,7 @@ def sync() -> str | None:
         chosen = read_settings().get("model")
         if chosen == PROFILE_SETTINGS["model"]:
             return None
-        disable()
+        disable(announce=True)
         record_history("off", reason="model_changed")
     if chosen is None:
         label = "the default model"
@@ -1243,6 +1385,166 @@ def changed_paths(before: TreeFingerprint, after: TreeFingerprint) -> set[str]:
     return changed
 
 
+def scratch_roots() -> tuple[Path, ...]:
+    configured = os.environ.get(SCRATCH_ROOTS_ENV)
+    names = (
+        [name for name in configured.split(os.pathsep) if name]
+        if configured is not None
+        else [*DEFAULT_SCRATCH_ROOTS, tempfile.gettempdir()]
+    )
+    return tuple(Path(name).resolve() for name in names)
+
+
+def inside_git_work_tree(path: Path) -> bool:
+    directory = next((p for p in path.parents if p.is_dir()), None)
+    if directory is None:
+        return False
+    return (
+        run_git(str(directory), "rev-parse", "--is-inside-work-tree") or ""
+    ).strip() == "true"
+
+
+def is_scratch_file(path: Path) -> bool:
+    """A throwaway file: in a temp folder and not tracked by any git work tree."""
+    return any(
+        path.is_relative_to(root) for root in scratch_roots()
+    ) and not inside_git_work_tree(path)
+
+
+def safe_resolve(path: Path) -> Path | None:
+    """`path.resolve()`, or None for a path the system rejects (an embedded NUL, a loop)."""
+    try:
+        return path.resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def is_claude_data_file(path: Path) -> bool:
+    base = safe_resolve(CLAUDE_DIR)
+    return base is not None and any(
+        path.is_relative_to(base / name) for name in CLAUDE_DATA_DIRS
+    )
+
+
+def is_throwaway(path: Path) -> bool:
+    """Files that are never project work: scratch scripts and Claude Code's own data."""
+    return is_claude_data_file(path) or is_scratch_file(path)
+
+
+def outside_root(root: str | None, name: str) -> bool:
+    """True for an absolute path that the git fingerprint of `root` cannot see."""
+    path = Path(name)
+    if not path.is_absolute():
+        return False
+    if root is None:
+        return True
+    resolved, base = safe_resolve(path), safe_resolve(Path(root))
+    return resolved is None or base is None or not resolved.is_relative_to(base)
+
+
+def edits_outside_root(root: str | None, edited_files: list[str]) -> list[str]:
+    """Files this task edited that the folder's git fingerprint misses, without throwaway files.
+
+    Relative paths belong to the project folder; with no folder at all they are all that is known.
+    The same file reached by two spellings is listed once.
+    """
+    found: list[str] = []
+    seen: set[str] = set()
+    for name in edited_files:
+        path = Path(name)
+        key = name
+        if path.is_absolute():
+            if not outside_root(root, name):
+                continue
+            resolved = safe_resolve(path)
+            if resolved is not None:
+                if is_throwaway(resolved):
+                    continue
+                key = str(resolved)
+        elif root is not None:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        found.append(name)
+    return found
+
+
+def git_top_level(path: Path) -> Path | None:
+    directory = next((p for p in path.parents if p.is_dir()), None)
+    if directory is None:
+        return None
+    top = (run_git(str(directory), "rev-parse", "--show-toplevel") or "").strip()
+    return Path(top) if top else None
+
+
+def match_name(root: str | None, name: str) -> str:
+    """The path as the project sees it, so parent folders like `test/` do not decide a rule."""
+    path = Path(name)
+    if not path.is_absolute():
+        return name
+    resolved = safe_resolve(path)
+    if resolved is None:
+        return path.name
+    for base in (Path(root) if root else None, git_top_level(resolved)):
+        base_resolved = safe_resolve(base) if base is not None else None
+        if base_resolved is not None and resolved.is_relative_to(base_resolved):
+            return resolved.relative_to(base_resolved).as_posix()
+    return path.name
+
+
+def read_regular(path: Path, limit: int) -> bytes | None:
+    """The first `limit` bytes of a regular file; None for pipes, devices and unreadable files.
+
+    Opened without blocking, so a FIFO named in an edit cannot hold the hook.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except (OSError, ValueError):
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        return os.read(fd, limit)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def count_lines(raw: bytes) -> int:
+    return min(
+        LINE_COUNT_CAP, raw.count(b"\n") + (0 if raw.endswith(b"\n") or not raw else 1)
+    )
+
+
+def outside_line_count(path: Path) -> int:
+    """Lines changed in a file of another repository; the whole file when git cannot say."""
+    resolved = safe_resolve(path)
+    top = git_top_level(resolved) if resolved is not None else None
+    if resolved is not None and top is not None and resolved.is_relative_to(top):
+        relative = resolved.relative_to(top).as_posix()
+        tracked = run_git(str(top), "ls-files", "--", relative)
+        numstat = run_git(str(top), "diff", "--numstat", "HEAD", "--", relative)
+        if tracked is not None and tracked.strip() and numstat is not None:
+            return sum(
+                int(count)
+                for row in numstat.splitlines()
+                for count in row.split("\t")[:2]
+                if count.isdigit()
+            )
+    return whole_file_line_count([str(path)])
+
+
+def whole_file_line_count(paths: list[str]) -> int:
+    total = 0
+    for name in paths[:NUMSTAT_MAX_PATHS]:
+        raw = read_regular(Path(name), COUNTED_FILE_MAX_BYTES)
+        if raw is not None:
+            total += count_lines(raw)
+    return total
+
+
 def changed_line_estimate(root: str, paths: list[str]) -> int:
     """Approximate added+deleted lines in `paths` (used only to choose the reviewer tier)."""
     sample = paths[:NUMSTAT_MAX_PATHS]
@@ -1257,13 +1559,9 @@ def changed_line_estimate(root: str, paths: list[str]) -> int:
     for path in sample:
         if path in counted:
             continue
-        try:
-            with (Path(root) / path).open("rb") as handle:
-                total += sum(
-                    1 for _ in zip(range(LINE_COUNT_CAP), handle, strict=False)
-                )
-        except OSError:
-            continue
+        raw = read_regular(Path(root) / path, COUNTED_FILE_MAX_BYTES)
+        if raw is not None:
+            total += count_lines(raw)
     return total
 
 
@@ -1271,6 +1569,7 @@ def changed_line_estimate(root: str, paths: list[str]) -> int:
 class ReviewCall:
     agent: str
     changes_required: bool
+    position: int = 0
 
 
 @dataclass(frozen=True)
@@ -1281,6 +1580,11 @@ class TurnActivity:
     tool_calls: int = 0
     final_text: str = ""
     last_check_ok: bool | None = None
+    planned: bool = False
+    tests_designed: bool = False
+    last_edit_position: int = -1
+    last_message_id: str | None = None
+    readable: bool = True
 
 
 def _entry_content(entry: JsonObject) -> object:
@@ -1360,7 +1664,7 @@ def read_turn_entries(path: Path) -> list[JsonObject]:
 
 def turn_activity(transcript_path: object) -> TurnActivity:
     """What happened since the user's latest prompt: file edits and reviewer calls."""
-    empty = TurnActivity([], [], False)
+    empty = TurnActivity([], [], False, readable=False)
     if not isinstance(transcript_path, str):
         return empty
     path = Path(transcript_path)
@@ -1373,20 +1677,59 @@ def turn_activity(transcript_path: object) -> TurnActivity:
     return summarise_turn(entries)
 
 
+VERDICT_PATTERN = re.compile(r"VERDICT:\s*(APPROVE|CHANGES REQUIRED)", re.IGNORECASE)
+APPROVE_VERDICT = "APPROVE"
+DESIGN_MARKER_PATTERN = re.compile(re.escape(DESIGN_MARKER), re.IGNORECASE)
+
+
+def last_verdict(text: str) -> str | None:
+    """The reviewer's final verdict: a later line wins over an earlier one it quotes."""
+    verdicts = VERDICT_PATTERN.findall(text)
+    return verdicts[-1].upper() if verdicts else None
+
+
+def is_project_work(path: str | None) -> bool:
+    """False for memory notes, plan files and scratch scripts: they never need a review."""
+    if path is None or not Path(path).is_absolute():
+        return True
+    resolved = safe_resolve(Path(path))
+    return resolved is None or not is_throwaway(resolved)
+
+
+def foreground_agent(block: JsonObject, tool_input: JsonObject) -> str | None:
+    """The subagent a foreground Agent call runs; None for anything else.
+
+    A background call answers at once with "launched", which says nothing about the work.
+    """
+    subagent = tool_input.get("subagent_type")
+    if (
+        block.get("name") != "Agent"
+        or not isinstance(subagent, str)
+        or tool_input.get("run_in_background") is True
+    ):
+        return None
+    return subagent
+
+
 def summarise_turn(entries: list[JsonObject]) -> TurnActivity:
     """Edits, checks, reviews, tool calls and the final answer of the latest task in `entries`."""
     start = (
         max((i for i, e in enumerate(entries) if _is_real_prompt(e)), default=-1) + 1
     )
-    edited: list[str] = []
-    reviewer_ids: dict[str, str] = {}
+    edit_calls: dict[str, tuple[str | None, int]] = {}
+    failed_edits: set[str] = set()
+    reviewer_calls: dict[str, tuple[str, int]] = {}
+    planner_ids: set[str] = set()
+    designer_ids: set[str] = set()
+    planned = False
+    tests_designed = False
     reviews: list[ReviewCall] = []
     check_ids: dict[str, int] = {}
     check_results: list[tuple[int, bool]] = []
-    last_edit_position = -1
     position = 0
     tool_calls = 0
     final_text = ""
+    last_message_id: str | None = None
     for entry in entries[start:]:
         content = _entry_content(entry)
         if not isinstance(content, list):
@@ -1401,9 +1744,18 @@ def summarise_turn(entries: list[JsonObject]) -> TurnActivity:
             )
             if text.strip():
                 final_text = text
+            message = entry.get("message")
+            message_id = message.get("id") if isinstance(message, dict) else None
+            if isinstance(message_id, str) and any(
+                isinstance(b, dict) and b.get("type") == "tool_use" for b in content
+            ):
+                last_message_id = message_id
         for block in content:
             if not isinstance(block, dict):
                 continue
+            call_id = str(block.get("id"))
+            result_id = str(block.get("tool_use_id"))
+            succeeded = block.get("is_error") is not True
             if block.get("type") == "tool_use":
                 position += 1
                 if block.get("name") not in NON_EVIDENCE_TOOLS:
@@ -1412,51 +1764,63 @@ def summarise_turn(entries: list[JsonObject]) -> TurnActivity:
                 tool_input: JsonObject = (
                     raw_input if isinstance(raw_input, dict) else {}
                 )
-                file_path = tool_input.get("file_path")
-                subagent = tool_input.get("subagent_type")
+                subagent = foreground_agent(block, tool_input)
                 if block.get("name") in FILE_EDIT_TOOLS:
-                    last_edit_position = position
-                if block.get("name") in FILE_EDIT_TOOLS and isinstance(file_path, str):
-                    edited.append(file_path)
+                    edit_calls[call_id] = (edited_path(tool_input), position)
                 elif is_check_command(block.get("name"), tool_input):
-                    check_ids[str(block.get("id"))] = position
-                elif (
-                    block.get("name") == "Agent"
-                    and isinstance(subagent, str)
-                    and subagent in REVIEWER_AGENTS
-                ):
-                    reviewer_ids[str(block.get("id"))] = subagent
-            elif (
-                block.get("type") == "tool_result"
-                and str(block.get("tool_use_id")) in check_ids
-            ):
-                check_results.append(
-                    (
-                        check_ids[str(block.get("tool_use_id"))],
-                        block.get("is_error") is not True,
+                    check_ids[call_id] = position
+                elif subagent in REVIEWER_AGENTS and subagent is not None:
+                    reviewer_calls[call_id] = (subagent, position)
+                # a plan or a test design counts once its answer is back, so an edit cannot
+                # be started in parallel with the plan it is meant to follow
+                if (subagent in PLANNER_AGENTS and subagent is not None) or block.get(
+                    "name"
+                ) == EXIT_PLAN_TOOL:
+                    planner_ids.add(call_id)
+                if subagent == TEST_DESIGNER_AGENT:
+                    designer_ids.add(call_id)
+            elif block.get("type") == "tool_result":
+                if not succeeded and result_id in edit_calls:
+                    failed_edits.add(result_id)  # denied or failed: nothing changed
+                if result_id in check_ids:
+                    check_results.append((check_ids[result_id], succeeded))
+                if succeeded and result_id in reviewer_calls:
+                    verdict_text = _result_text(block)
+                    agent, called_at = reviewer_calls[result_id]
+                    reviews.append(
+                        ReviewCall(
+                            agent,
+                            last_verdict(verdict_text) != APPROVE_VERDICT,
+                            called_at,
+                        )
                     )
-                )
-            elif (
-                block.get("type") == "tool_result"
-                and str(block.get("tool_use_id")) in reviewer_ids
-            ):
-                verdict_text = _result_text(block)
-                reviews.append(
-                    ReviewCall(
-                        reviewer_ids[str(block.get("tool_use_id"))],
-                        CHANGES_REQUIRED_MARKER in verdict_text,
+                if succeeded:
+                    planned = planned or result_id in planner_ids
+                    tests_designed = tests_designed or (
+                        result_id in designer_ids
+                        and DESIGN_MARKER_PATTERN.search(_result_text(block))
+                        is not None
                     )
-                )
+    applied = [
+        call
+        for call_id, call in edit_calls.items()
+        if call_id not in failed_edits and is_project_work(call[0])
+    ]
+    last_edit_position = max((at for _, at in applied), default=-1)
     later_checks = sorted(r for r in check_results if r[0] > last_edit_position)
     verified = bool(later_checks) and later_checks[-1][1]
     last_check_ok = max(check_results)[1] if check_results else None
     return TurnActivity(
-        sorted(set(edited)),
+        sorted({path for path, _ in applied if path is not None}),
         reviews,
         verified,
         tool_calls,
         final_text[:EVIDENCE_TEXT_MAX_CHARS],
         last_check_ok,
+        planned,
+        tests_designed,
+        last_edit_position,
+        last_message_id,
     )
 
 
@@ -1491,52 +1855,76 @@ def secret_kind(text: str) -> str | None:
 
 
 def _whole_file_lines(shown: str, path: Path) -> Iterator[tuple[str, int, str]]:
-    try:
-        with path.open("rb") as handle:
-            raw = handle.read(SECRET_SCAN_MAX_BYTES)
-    except OSError:
-        return
-    if b"\0" in raw:
+    raw = read_regular(path, SECRET_SCAN_MAX_BYTES)
+    if raw is None or b"\0" in raw:
         return
     for number, text in enumerate(raw.decode("utf-8", "replace").splitlines(), 1):
         yield shown, number, text
+
+
+def parse_added_lines(
+    output: str, shown: str | None = None
+) -> Iterator[tuple[str, int, str]]:
+    """(path, line number, text) of each added line in `git diff -U0` output."""
+    current: str | None = None
+    number = 0
+    for line in output.splitlines():
+        if line.startswith("+++ "):
+            target = line[4:].split("\t")[0]  # git appends a tab to names with a space
+            current = (shown or target[2:]) if target.startswith("b/") else None
+        elif line.startswith("@@"):
+            hunk = HUNK_HEADER_PATTERN.match(line)
+            number = int(hunk.group(1)) if hunk else 0
+        elif line.startswith("+") and current is not None:
+            yield current, number, line[1:]
+            number += 1
+
+
+GIT_ADDED_LINES_ARGS = (
+    "diff",
+    "-U0",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "HEAD",
+)
+
+
+def outside_added_lines(path: Path) -> Iterator[tuple[str, int, str]]:
+    """Added lines of a file in another git repository; the whole file when git cannot say."""
+    resolved = safe_resolve(path)
+    top = git_top_level(resolved) if resolved is not None else None
+    if resolved is not None and top is not None and resolved.is_relative_to(top):
+        relative = resolved.relative_to(top).as_posix()
+        output = run_git(str(top), *GIT_ADDED_LINES_ARGS, "--", relative)
+        tracked = run_git(str(top), "ls-files", "--", relative)
+        if output is not None and tracked is not None and tracked.strip():
+            yield from parse_added_lines(output, str(path))
+            return
+    yield from _whole_file_lines(str(path), path)
 
 
 def added_lines(root: str | None, paths: list[str]) -> Iterator[tuple[str, int, str]]:
     """Lines the task added: the uncommitted git diff, or whole files git cannot diff."""
     sample = paths[:SECRET_SCAN_MAX_FILES]
     diffed: set[str] = set()
-    if root is not None:
-        output = (
-            run_git(
-                root,
-                "diff",
-                "-U0",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-textconv",
-                "HEAD",
-                "--",
-                *sample,
-            )
-            or ""
+    # one path outside the repository would make git refuse the whole diff
+    in_repo = [name for name in sample if not outside_root(root, name)]
+    if root is not None and in_repo:
+        output = run_git(root, *GIT_ADDED_LINES_ARGS, "--", *in_repo) or ""
+        # a file whose diff only deletes lines is still diffed: its old content is not new
+        diffed.update(
+            line[6:].split("\t")[0]
+            for line in output.splitlines()
+            if line.startswith("+++ b/")
         )
-        current: str | None = None
-        number = 0
-        for line in output.splitlines():
-            if line.startswith("+++ "):
-                target = line[4:]
-                current = target[2:] if target.startswith("b/") else None
-                if current is not None:
-                    diffed.add(current)
-            elif line.startswith("@@"):
-                hunk = HUNK_HEADER_PATTERN.match(line)
-                number = int(hunk.group(1)) if hunk else 0
-            elif line.startswith("+") and current is not None:
-                yield current, number, line[1:]
-                number += 1
+        yield from parse_added_lines(output)
     for path in sample:
-        if path not in diffed:
+        if outside_root(root, path):
+            yield from outside_added_lines(Path(path))
+        elif path not in diffed:
             yield from _whole_file_lines(path, Path(root, path) if root else Path(path))
 
 
@@ -1544,7 +1932,9 @@ def find_secrets(root: str | None, paths: list[str]) -> list[SecretFinding]:
     findings: list[SecretFinding] = []
     for path, number, text in added_lines(root, paths):
         kind = secret_kind(text)
-        if kind == GENERIC_SECRET_KIND and FIXTURE_PATH_PATTERN.search(path):
+        if kind == GENERIC_SECRET_KIND and FIXTURE_PATH_PATTERN.search(
+            match_name(root, path)
+        ):
             continue
         if kind is not None:
             findings.append(SecretFinding(path, number, kind))
@@ -1560,7 +1950,10 @@ def review_state_path(session_id: object) -> Path | None:
 
 
 def prune_review_states(now: float) -> None:
-    for state in REVIEW_DIR.glob("*.json"):
+    for state in (
+        *REVIEW_DIR.glob("*.json"),
+        *REVIEW_DIR.glob("*" + SESSION_LOCK_SUFFIX),
+    ):
         try:
             if now - state.stat().st_mtime > REVIEW_STATE_MAX_AGE_SECONDS:
                 state.unlink()
@@ -1584,16 +1977,19 @@ def _display_path(path: str) -> str:
 def review_instruction(agent: str, after_changes_required: bool) -> str:
     if after_changes_required:
         return (
-            "The last review requested changes. Fix every confirmed blocker or major finding, "
+            "The last review requested changes or gave no verdict, or you edited after it. Fix "
+            "every confirmed blocker or major finding, "
             f"re-run the checks, then call the {agent} agent again on the updated diff"
             " with the task goal, the file list and the `git diff` (plus the content of new files)."
             f" The reviewer checks every scenario for a test ({SCENARIO_REVIEW_NOTE})."
+            f" {VERDICT_REQUEST}"
         )
     return (
         f"An Opus review is required before you finish. Call the {agent} agent with the task "
         "goal, the file list and the `git diff` (plus the content of new files). Fix every "
         "confirmed blocker or major finding and re-verify. "
-        f"The reviewer checks every scenario for a test ({SCENARIO_REVIEW_NOTE})."
+        f"The reviewer checks every scenario for a test ({SCENARIO_REVIEW_NOTE}). "
+        f"{VERDICT_REQUEST}"
     )
 
 
@@ -1602,6 +1998,7 @@ def gate_instruction(
     secrets: list[SecretFinding],
     needs_check: bool,
     review: str | None,
+    needs_design: bool = False,
 ) -> str:
     shown = ", ".join(f"`{_display_path(p)}`" for p in paths[:REASON_MAX_FILES])
     more = (
@@ -1619,6 +2016,8 @@ def gate_instruction(
             "or a secret store instead; never repeat the value. If it is a deliberate test "
             "fixture, say so in your final answer."
         )
+    if needs_design:
+        steps.append(TEST_DESIGN_INSTRUCTION)
     if needs_check:
         steps.append(
             "No passing test, lint, type-check or build run was seen after your last edit. "
@@ -1628,10 +2027,22 @@ def gate_instruction(
     if review is not None:
         steps.append(review)
     numbered = " ".join(f"{i}. {step}" for i, step in enumerate(steps, 1))
+    quoted = [
+        label
+        for label, wanted in (
+            ("the check result", needs_check),
+            ("the review verdict", review is not None),
+        )
+        if wanted
+    ]
+    closing = (
+        f" Then finish, quoting {' and '.join(quoted)} in your final answer."
+        if quoted
+        else " Then finish."
+    )
     return (
         f"Model routing review gate: this task changed {len(paths)} file(s): {shown}{more}. "
-        f"Before you finish: {numbered} Then finish, quoting the check result and the "
-        "review verdict in your final answer."
+        f"Before you finish: {numbered}{closing}"
     )
 
 
@@ -1654,12 +2065,17 @@ def secret_reminder(findings: list[SecretFinding]) -> JsonObject | None:
 
 
 def give_up_notice(
-    blocks: int, secrets: bool, needs_check: bool, needs_review: bool
+    blocks: int,
+    secrets: bool,
+    needs_check: bool,
+    needs_review: bool,
+    needs_design: bool = False,
 ) -> str:
     missing = [
         label
         for label, flag in (
             ("a possible secret is still in the change", secrets),
+            ("no Opus test design was seen", needs_design),
             ("no passing check run was seen", needs_check),
             ("the Opus review did not approve this change", needs_review),
         )
@@ -1689,10 +2105,17 @@ def review_gate_decision(
     root: str | None = None
     if before is not None and after is not None:
         root = after.root
-        paths = sorted(changed_paths(before, after))
-        lines = changed_line_estimate(root, paths) if paths else 0
+        tracked = sorted(changed_paths(before, after))
+        elsewhere = edits_outside_root(root, activity.edited_files)
+        paths = [*tracked, *(name for name in elsewhere if name not in tracked)]
+        lines = (changed_line_estimate(root, tracked) if tracked else 0) + sum(
+            outside_line_count(Path(name)) for name in elsewhere[:NUMSTAT_MAX_PATHS]
+        )
     else:
-        paths, lines = activity.edited_files, 0
+        paths = edits_outside_root(None, activity.edited_files)
+        lines = sum(
+            outside_line_count(Path(name)) for name in paths[:NUMSTAT_MAX_PATHS]
+        )
     if not paths:
         return None
     all_secrets = find_secrets(root, paths)
@@ -1702,9 +2125,18 @@ def review_gate_decision(
     needs_check = not activity.verified_after_last_edit and not all(
         DOC_ONLY_PATH_PATTERN.search(path) for path in paths
     )
+    named = [match_name(root, path) for path in paths]
+    needs_design = not activity.tests_designed and any(
+        not DOC_ONLY_PATH_PATTERN.search(name) and not TEST_PATH_PATTERN.search(name)
+        for name in named
+    )
     last_review = activity.reviews[-1] if activity.reviews else None
-    needs_review = last_review is None or last_review.changes_required
-    if not (secrets or needs_check or needs_review):
+    needs_review = (
+        last_review is None
+        or last_review.changes_required
+        or last_review.position < activity.last_edit_position
+    )
+    if not (secrets or needs_check or needs_review or needs_design):
         return secret_reminder(all_secrets)
     blocks = state.get("blocks", 0) if isinstance(state.get("blocks"), int) else 0
     if blocks >= MAX_REVIEW_BLOCKS_PER_TASK:
@@ -1716,21 +2148,33 @@ def review_gate_decision(
             secrets=len(secrets),
             unchecked=needs_check,
             unreviewed=needs_review,
+            undesigned=needs_design,
         )
         return {
             "systemMessage": give_up_notice(
-                blocks, bool(secrets), needs_check, needs_review
+                blocks, bool(secrets), needs_check, needs_review, needs_design
             )
         }
-    agent = choose_reviewer(paths, lines)
+    agent = choose_reviewer(named, lines)
     REVIEW_DIR.mkdir(parents=True, exist_ok=True)
-    write_json_atomic(
+    new_flags = flagged | {secret_key(f) for f in secrets}
+    merge_session_state(
         state_path,
-        {
-            **state,
-            "blocks": blocks + 1,
+        lambda current: {
+            "blocks": max(
+                blocks,
+                current["blocks"] if isinstance(current.get("blocks"), int) else 0,
+            )
+            + 1,
             "updated": now,
-            "secrets_flagged": sorted(flagged | {secret_key(f) for f in secrets}),
+            "secrets_flagged": sorted(
+                new_flags
+                | (
+                    set(current["secrets_flagged"])
+                    if isinstance(current.get("secrets_flagged"), list)
+                    else set()
+                )
+            ),
         },
     )
     log_sync_event(
@@ -1741,13 +2185,14 @@ def review_gate_decision(
         lines=lines,
         secrets=len(secrets),
         unchecked=needs_check,
+        undesigned=needs_design,
     )
     review = (
         review_instruction(agent, last_review is not None) if needs_review else None
     )
     return {
         "decision": "block",
-        "reason": gate_instruction(paths, secrets, needs_check, review),
+        "reason": gate_instruction(paths, secrets, needs_check, review, needs_design),
     }
 
 
@@ -1904,18 +2349,78 @@ def take_snapshot(
         fingerprint = None
     now = datetime.now(timezone.utc).timestamp()
     REVIEW_DIR.mkdir(parents=True, exist_ok=True)
-    write_json_atomic(
-        state_path,
-        {
-            "fingerprint": fingerprint.to_json() if fingerprint else None,
-            "blocks": 0,
-            "evidence_blocks": 0,
-            "updated": now,
-            **({"turn_level": level} if level is not None else {}),
-            **({"triage": triage} if triage is not None else {}),
-        },
-    )
+    fresh = {
+        "fingerprint": fingerprint.to_json() if fingerprint else None,
+        "blocks": 0,
+        "evidence_blocks": 0,
+        "updated": now,
+        **({"turn_level": level} if level is not None else {}),
+        **({"triage": triage} if triage is not None else {}),
+    }
+    try:
+        with session_state_lock(state_path):
+            write_json_atomic(state_path, fresh)
+    except BusyError:
+        write_json_atomic(state_path, fresh)  # a new task must start clean, lock or not
     prune_review_states(now)
+
+
+def last_history_entry() -> JsonObject | None:
+    """The newest on/off event, read from the end of the history log; None if there is none."""
+    try:
+        with HISTORY_FILE.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - HISTORY_TAIL_BYTES))
+            tail = handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in reversed(tail.splitlines()):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        return entry if isinstance(entry, dict) else None
+    return None
+
+
+def switched_off_by_model_choice() -> bool:
+    entry = last_history_entry()
+    return (
+        not is_active()
+        and entry is not None
+        and entry.get("state") == "off"
+        and entry.get("reason") == AUTO_OFF_REASON
+    )
+
+
+def claim_off_notice(payload: JsonObject) -> bool:
+    """True the first time a conversation is told routing is off; later prompts stay quiet."""
+    state_path = review_state_path(payload.get("session_id"))
+    if state_path is None:
+        return True
+    claimed: list[bool] = []
+
+    def claim(current: JsonObject) -> JsonObject:
+        if current.get("off_noticed") is True:
+            return {}
+        claimed.append(True)
+        return {"off_noticed": True}
+
+    merge_session_state(state_path, claim)
+    # routing is off, so nothing else tidies these per-conversation files
+    prune_review_states(datetime.now(timezone.utc).timestamp())
+    return bool(claimed)
+
+
+def run_off_notice() -> int:
+    """Hook on SessionStart and UserPromptSubmit while routing is off after a model choice."""
+    try:
+        payload = read_hook_payload()
+        if switched_off_by_model_choice() and claim_off_notice(payload):
+            sys.stdout.write(json.dumps({"systemMessage": ROUTING_OFF_NOTICE}) + "\n")
+    except (ProfileError, OSError, ValueError, RecursionError) as err:
+        log_sync_event("error", "off_notice_failed", error=str(err))
+    return EXIT_OK
 
 
 def run_prompt_start() -> int:
@@ -1932,6 +2437,12 @@ def run_prompt_start() -> int:
     if message is not None:
         log_sync_event("info", "auto_off", message=message)
         output["systemMessage"] = message
+        try:
+            claim_off_notice(
+                payload
+            )  # told on this message; the notice hook stays quiet
+        except (ProfileError, OSError, ValueError, RecursionError) as err:
+            log_sync_event("error", "off_notice_claim_failed", error=str(err))
     try:
         if is_active():
             now = datetime.now(timezone.utc).timestamp()
@@ -2029,8 +2540,8 @@ def evidence_gate_decision(
         else []
     )
     if issues:
-        write_json_atomic(
-            state_path, {**state, "evidence_blocks": blocks + 1, "updated": now}
+        merge_session_state(
+            state_path, lambda _: {"evidence_blocks": blocks + 1, "updated": now}
         )
         log_sync_event("info", "evidence_requested", issues=len(issues))
         numbered = " ".join(f"{i}. {text}" for i, text in enumerate(issues, 1))
@@ -2045,10 +2556,148 @@ def evidence_gate_decision(
         and not activity.tool_calls
         and asserts_verification(activity.final_text)
     ):
-        write_json_atomic(state_path, {**state, "claim_notice": True, "updated": now})
+        merge_session_state(
+            state_path, lambda _: {"claim_notice": True, "updated": now}
+        )
         log_sync_event("info", "claim_notice")
         return {"systemMessage": CLAIM_NOTICE}
     return None
+
+
+def plan_exempt(path: str) -> bool:
+    """Files that are not code, or throwaway scratch files, need no plan."""
+    if DOC_ONLY_PATH_PATTERN.search(path) is not None:
+        return True
+    resolved = safe_resolve(Path(path)) if Path(path).is_absolute() else None
+    return resolved is not None and is_throwaway(resolved)
+
+
+def edited_path(tool_input: object) -> str | None:
+    if not isinstance(tool_input, dict):
+        return None
+    for key in ("file_path", "notebook_path"):
+        value = tool_input.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+@contextmanager
+def session_state_lock(state_path: Path) -> Iterator[None]:
+    """One lock per conversation, so a long turn in one never delays another."""
+    REVIEW_DIR.mkdir(parents=True, exist_ok=True)
+    with held_lock(
+        state_path.with_suffix(SESSION_LOCK_SUFFIX),
+        "review state is busy",
+        HOOK_STATE_LOCK_WAIT_SECONDS,
+    ):
+        yield
+
+
+def merge_session_state(
+    state_path: Path, changes: Callable[[JsonObject], JsonObject]
+) -> JsonObject:
+    """Under the conversation's lock: re-read the state, apply `changes`, write it back.
+
+    A lock still busy after a short wait is not a reason to lose the update, so the write then
+    goes ahead without it.
+    """
+
+    def apply() -> JsonObject:
+        state = read_json_object(state_path) if state_path.is_file() else {}
+        updated = {**state, **changes(state)}
+        REVIEW_DIR.mkdir(parents=True, exist_ok=True)
+        write_json_atomic(state_path, updated)
+        return updated
+
+    try:
+        with session_state_lock(state_path):
+            return apply()
+    except BusyError:
+        return apply()
+
+
+def denied_batches(state: JsonObject) -> list[str]:
+    raw = state.get("plan_denied")
+    return (
+        [item for item in raw if isinstance(item, str)] if isinstance(raw, list) else []
+    )
+
+
+def plan_gate_decision(
+    payload: JsonObject, activity: TurnActivity | None = None
+) -> JsonObject | None:
+    """PreToolUse output: deny a code edit until an Opus plan exists for this task.
+
+    The 3-refusal budget counts assistant messages, not edit calls: four edits sent together
+    are one attempt, so the model always gets its chance to call the planner.
+    """
+    if not is_active() or payload.get("tool_name") not in FILE_EDIT_TOOLS:
+        return None
+    path = edited_path(payload.get("tool_input"))
+    state_path = review_state_path(payload.get("session_id"))
+    if path is None or state_path is None or plan_exempt(path):
+        return None
+    state = read_json_object(state_path) if state_path.is_file() else {}
+    if state.get("planned") is True or state.get("plan_gave_up") is True:
+        return None
+    if (
+        activity is None
+    ):  # parsed before any lock is taken: a long turn never blocks others
+        activity = turn_activity(payload.get("transcript_path"))
+    if not activity.readable:
+        log_sync_event("warn", "plan_gate_transcript_unreadable")
+        return None
+    if activity.planned:
+        merge_session_state(state_path, lambda _: {"planned": True})
+        return None
+    batch = activity.last_message_id or f"call-{len(denied_batches(state))}"
+    outcome: dict[str, int | bool] = {}
+
+    def refuse(current: JsonObject) -> JsonObject:
+        denied = denied_batches(current)
+        if batch not in denied:
+            if len(denied) >= PLAN_GATE_MAX_DENIALS:
+                outcome["gave_up"] = True
+                return {"plan_gave_up": True}
+            denied.append(batch)
+        outcome["refusals"] = len(denied)
+        return {"plan_denied": denied[-PLAN_DENIED_BATCHES_KEPT:]}
+
+    merge_session_state(state_path, refuse)
+    if outcome.get("gave_up"):
+        log_sync_event("warn", "plan_gate_gave_up", refusals=PLAN_GATE_MAX_DENIALS)
+        return {"systemMessage": PLAN_GAVE_UP_NOTICE}
+    log_sync_event("info", "plan_required", refusals=outcome.get("refusals"))
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": PRE_TOOL_USE_EVENT,
+            "permissionDecision": "deny",
+            "permissionDecisionReason": PLAN_REQUIRED_REASON,
+        }
+    }
+
+
+def run_plan_gate() -> int:
+    """PreToolUse hook on file edits. Fails open: a hook problem never blocks an edit."""
+    try:
+        decision = plan_gate_decision(read_hook_payload())
+    except (
+        ProfileError,
+        OSError,
+        ValueError,
+        RecursionError,
+        TypeError,
+        AttributeError,
+        KeyError,
+    ) as err:
+        log_sync_event(
+            "error", "plan_gate_failed", error=f"{type(err).__name__}: {err}"
+        )
+        return EXIT_OK
+    if decision is not None:
+        sys.stdout.write(json.dumps(decision) + "\n")
+    return EXIT_OK
 
 
 def run_review_gate() -> int:
@@ -2790,7 +3439,9 @@ def refresh_installed_hooks(settings: JsonObject) -> JsonObject:
         refreshed = settings
     if not is_active():
         return refreshed
-    return add_routing_hooks(with_current_profile_settings(refreshed))
+    return add_routing_hooks(
+        with_current_profile_settings(with_off_notice_hook(refreshed, False))
+    )
 
 
 def with_current_profile_settings(settings: JsonObject) -> JsonObject:
@@ -2896,7 +3547,11 @@ def refreshed_copies(
         )
     for name in available:
         installed = installed_copy_of(name)
-        if name in recorded or os.path.lexists(claim_of(name)):
+        # a copy you deleted stays deleted; only files new in this version are added
+        if name in recorded:
+            continue
+        if os.path.lexists(claim_of(name)):
+            log_sync_event("warn", "shipped_file_name_taken", name=name)
             continue
         installed.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -2968,7 +3623,9 @@ def run_install_hooks() -> int:
 
 def run_uninstall_hooks() -> int:
     """Run by the installer before it removes the files: drops the update hook."""
-    change_hooks(lambda settings: with_update_hook(settings, False))
+    change_hooks(
+        lambda settings: with_off_notice_hook(with_update_hook(settings, False), False)
+    )
     return EXIT_OK
 
 
@@ -3033,6 +3690,10 @@ def run_help() -> int:
 def run_switch(turn_on: bool) -> int:
     """Switch routing on or off; asking for the state it is already in is a harmless no-op."""
     if is_active() == turn_on:
+        if not turn_on and switched_off_by_model_choice():
+            # you now want it off for good: stop announcing the automatic off
+            change_hooks(lambda settings: with_off_notice_hook(settings, False))
+            record_history("off")
         sys.stdout.write(
             f"Routing is already {'ON' if turn_on else 'OFF'}; nothing changed.\n"
             + describe_status()
@@ -3054,6 +3715,8 @@ COMMANDS: dict[str, Callable[[], int]] = {
     "snapshot": run_snapshot,
     "prompt-start": run_prompt_start,
     "review-gate": run_review_gate,
+    "plan-gate": run_plan_gate,
+    "off-notice": run_off_notice,
     "auto-update": run_auto_update,
     BACKGROUND_UPDATE_COMMAND: run_background_update,
     "update": lambda: run_manual_update(True),

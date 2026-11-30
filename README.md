@@ -74,7 +74,14 @@ A question that only mentions billing or auth stays cheap. The check only sugges
 
 **Investigations get Opus, and the conversation remembers.** Reading evidence about a database or a production system ("why is this query slow", "find the solution", "rows examined", "check the prod db") is sized critical, because a misread number is the costliest mistake. And a conversation about hard work stays hard: short follow-ups carry no keywords of their own, so for the next 2 hours (up to 8 messages) a follow-up about the same subject keeps the level, while a generic one ("then what should I do?") drops one level. Closing words ("ok", "thanks") and long silences end it. Only the level, a few keywords and a counter are remembered, never your messages. The two effort skills also tell Claude to say where every number came from, mark what it inferred, and re-read raw logs and query plans before concluding.
 
-**A change cannot be finished until it is proven and reviewed.** When a task changed files, Claude is asked for three things, in one message:
+**The order every code change follows.** While routing is on:
+
+1. **Opus plans first.** The first code edit of a task is refused until an Opus plan exists: the `routing-planner` agent, an earlier `deep-reasoner` analysis, or a plan you approved in plan mode. Docs and scratch files are exempt. A small change gets a three-line plan.
+2. **Sonnet builds** to that plan.
+3. **Opus designs the tests.** The `routing-test-designer` agent lists every scenario (normal path, boundaries, invalid input, failures, concurrency, security, backward compatibility, regressions); one test is written per scenario.
+4. **Opus reviews.** The reviewer builds its own list and compares it with the designer's; a scenario without a test sends the change back, and it is fixed and reviewed again.
+
+**A change cannot be finished until it is proven and reviewed.** When a task changed files, in any folder (not only the one Claude was opened in), Claude is asked for up to four things, in one message: an Opus test design, a passing check, an Opus review, and no secrets in new code. The last three are described below.
 
 1. **A passing check.** A test, lint, type-check or build command must have run and passed *after the last edit*. Documentation-only changes are exempt.
 2. **An Opus review.** Small changes go to `code-reviewer` (Opus, high effort); large or risky ones (auth, billing, payments, security, secrets, migrations, webhooks, over 150 lines or 8 files) go to `deep-reasoner` (Opus, high effort). A `CHANGES REQUIRED` verdict means fix and review again. Both reviewers also list every scenario the change can meet (normal path, boundaries, invalid input, failures, concurrency, security, backward compatibility, each bug fixed) with the test that covers it; any scenario without a test is a major finding, so the change is sent back until it has one.
@@ -88,14 +95,14 @@ A question that only mentions billing or auth stays cheap. The check only sugges
 
 Each message is sent back at most once, never in a loop, and the answer is never stored or logged. On two weeks of the author's real use: 4 send-backs and 14 notices across 670 tasks. Two default standards back this up: every answer says what was verified and how, and what was not; and every scenario is tested, none skipped.
 
-It never traps a session: after two requests it lets Claude finish and tells you what is still missing. Questions and explanations that change nothing are never checked, so they cost nothing extra. Expect the Opus review to add some token cost to every code change; that is the price of the safety net.
+It never traps a session: after three requests it lets Claude finish and tells you what is still missing. Questions and explanations that change nothing are never checked, so they cost nothing extra. Expect the Opus review to add some token cost to every code change; that is the price of the safety net.
 
 **Your standards ride along.** A short file, `~/.claude/model-profile/standards/standards.md`, is added to every new conversation (capped at 4,000 characters). The default rules: enterprise-grade quality, never claim "done" without driving the real flow, production is live so be backward-compatible and additive, testable SOLID design, fix only what was asked, and security by default. **Edit that file to your own rules.**
 
 ## What it changes on your machine
 
-- `~/.claude/settings.json`: `model` (set to `opusplan`), `effortLevel`, and hooks on four events (model change, session start, each message, and when Claude finishes). `off` restores what you had and removes exactly what `on` added. Your own settings and hooks are left alone. One more session-start hook, for automatic updates, is added at install, kept while routing is off, and removed by `uninstall`.
-- `~/.claude/agents/`: four helper agents while routing is on (`Explore` replaces the built-in one with a Haiku version).
+- `~/.claude/settings.json`: `model` (set to `opusplan`), `effortLevel`, and hooks on five events (model change, session start, each message, before each file edit, and when Claude finishes). `off` restores what you had and removes exactly what `on` added. Your own settings and hooks are left alone. One more session-start hook, for automatic updates, is added at install, kept while routing is off, and removed by `uninstall`.
+- `~/.claude/agents/`: six helper agents while routing is on: `Explore` (replaces the built-in one with a Haiku version), `log-reader`, `routing-planner`, `routing-test-designer`, `code-reviewer`, `deep-reasoner`.
 - `~/.claude/skills/`: `deep-work` and `critical-work` while routing is on. It refuses to install if you already have a skill with either name.
 - `~/.claude/commands/`: `/model-profile` and `/complex`.
 - `~/.claude/bin/` and `~/.claude/model-profile/`: the tool itself, your standards file, a small on/off history log, a size-capped event log (events only, never message text) and per-conversation review state (cleaned up after a week).
@@ -113,8 +120,11 @@ Nothing about you or your work is sent anywhere. The hooks run in an isolated Py
 | Routing switched itself off | You picked a model with `/model`. `/model-profile on` switches it back on |
 | Claude says "evidence check" and answers again | Intended: the answer claimed tests pass after a failed check, or stated facts about data in critical work without running anything. It asks once per message. |
 | A notice says "no tool ran in this turn" | Claude claimed a check it did not run in that message. If it matters, ask it to run the check now. |
-| Claude keeps asking for an Opus review | Intended after a change; let it run. After two requests it stops asking and tells you the change is unreviewed |
-| Claude asks to run checks for a tiny change | Intended. If the project has no tests or lint, Claude says so and the request stops after two tries |
+| "Model routing plan gate: no code is edited before an Opus plan exists" | Intended: Claude calls the `routing-planner` agent, then the edit goes through. After 3 refusals in one task it lets work continue. Docs and scratch files are never refused |
+| "No Opus test design was seen for this change" | Intended: Claude calls `routing-test-designer`, writes one test per scenario and runs them. Tests-only or docs-only changes are exempt |
+| "routing is OFF because a model was chosen with /model" | You picked a model, so nothing plans, designs tests or reviews. `/model-profile on` brings it back |
+| Claude keeps asking for an Opus review | Intended after a change; let it run. After three requests it stops asking and tells you the change is unreviewed |
+| Claude asks to run checks for a tiny change | Intended. If the project has no tests or lint, Claude says so and the request stops after three tries |
 | A "possible secret" is just a test value | Put fixtures under `tests/` or name them `*.example`, or tell Claude it is deliberate: you get one warning, then it is only reported |
 | `on` says "refusing to overwrite" a skill | You already have a skill named `deep-work` or `critical-work`. Rename yours and run `on` again |
 | "settings.json changed while it was being updated" | Another program saved your settings at the same moment. Nothing was overwritten; run the command again |

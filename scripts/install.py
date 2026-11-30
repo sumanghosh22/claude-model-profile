@@ -95,7 +95,7 @@ UPDATE_LOCK = "model-profile/.update.lock"
 UPDATER_ENV = "CLAUDE_MODEL_PROFILE_UPDATING"
 # per-session review-gate state (only files this tool names: <session>.json, never links)
 RUNTIME_DIRS = ("model-profile/review",)
-RUNTIME_SUFFIX = ".json"
+RUNTIME_SUFFIXES = (".json", ".lock")
 PURGE_FILES = ("model-profile/history.jsonl",)
 
 
@@ -449,9 +449,10 @@ def uninstall(purge: bool, force: bool) -> int:
     for name in RUNTIME_DIRS:
         directory = claude_dir() / name
         if directory.is_dir() and not directory.is_symlink():
-            for state in directory.glob(f"*{RUNTIME_SUFFIX}"):
-                if state.is_file() and not state.is_symlink():
-                    state.unlink()
+            for suffix in RUNTIME_SUFFIXES:
+                for state in directory.glob(f"*{suffix}"):
+                    if state.is_file() and not state.is_symlink():
+                        state.unlink()
     manifest_path().unlink(missing_ok=True)
     if purge:
         for name in PURGE_FILES:

@@ -5,23 +5,37 @@ Each test builds a real git repository and a real-format transcript inside a thr
 
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import unittest
 from pathlib import Path
 
+from loader import load_script
 from paths import PROFILE_CLI
 from test_model_profile import REVIEW_GATE_COMMAND, SandboxTestCase
 
 EXIT_OK = 0
 SESSION = "session-123"
+SCRATCH_ROOTS_ENV = "CLAUDE_MODEL_PROFILE_SCRATCH_ROOTS"
+MAX_BLOCKS = 3  # MAX_REVIEW_BLOCKS_PER_TASK
 GATE_SECONDS_LIMIT = 5.0
 
 
 class ReviewGateTestCase(SandboxTestCase):
+    # Every task starts with its Opus test design done, so the older tests keep testing what they
+    # were written for. The tests of the design requirement itself switch this off.
+    design_by_default = True
+    design_calls = 0
+
     def setUp(self) -> None:
         super().setUp()
         self.run_cli("on")
+        # throwaway files live here; every other folder in the sandbox counts as real work
+        self.scratch = self.home / "scratch"
+        self.scratch.mkdir()
         self.repo = self.home / "work" / "repo"
         self.repo.mkdir(parents=True)
         self.git("init", "-q")
@@ -50,7 +64,11 @@ class ReviewGateTestCase(SandboxTestCase):
         return subprocess.run(
             [sys.executable, "-I", str(PROFILE_CLI), command],
             input=json.dumps(payload),
-            env={**os.environ, "HOME": str(self.home)},
+            env={
+                **os.environ,
+                "HOME": str(self.home),
+                SCRATCH_ROOTS_ENV: str(self.scratch),
+            },
             capture_output=True,
             text=True,
             check=False,
@@ -79,8 +97,20 @@ class ReviewGateTestCase(SandboxTestCase):
             "snapshot", self.payload(hook_event_name="UserPromptSubmit", prompt=text)
         )
         self.assertEqual(result.returncode, EXIT_OK, result.stderr)
+        if self.design_by_default:
+            ReviewGateTestCase.design_calls += 1
+            self.record_design(f"default-design-{ReviewGateTestCase.design_calls}")
 
-    def record_review(self, agent: str, verdict: str, call_id: str = "toolu_1") -> None:
+    def record_agent(
+        self,
+        agent: str,
+        result: str,
+        call_id: str,
+        is_error: bool = False,
+        answered: bool = True,
+        **input_extra: object,
+    ) -> None:
+        """A subagent call and, when `answered`, its result, in transcript format."""
         self.entries.append(
             {
                 "type": "assistant",
@@ -92,33 +122,56 @@ class ReviewGateTestCase(SandboxTestCase):
                             "name": "Agent",
                             "input": {
                                 "subagent_type": agent,
-                                "prompt": "review",
-                                "description": "review",
+                                "prompt": "brief",
+                                "description": "brief",
+                                **input_extra,
                             },
                         }
                     ]
                 },
             }
         )
-        self.entries.append(
-            {
-                "type": "user",
-                "message": {
-                    "content": [
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": call_id,
-                            "content": [
-                                {"type": "text", "text": f"Findings...\n{verdict}"}
-                            ],
-                        }
-                    ]
-                },
-            }
-        )
+        if answered:
+            self.entries.append(self.tool_result(call_id, result, is_error))
         self.write_transcript()
 
-    def record_edit(self, file_path: str) -> None:
+    @staticmethod
+    def tool_result(call_id: str, text: str, is_error: bool = False) -> dict:
+        return {
+            "type": "user",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": call_id,
+                        "is_error": is_error,
+                        "content": [{"type": "text", "text": text}],
+                    }
+                ]
+            },
+        }
+
+    def record_review(self, agent: str, verdict: str, call_id: str = "toolu_1") -> None:
+        self.record_agent(agent, f"Findings...\n{verdict}", call_id)
+
+    def record_design(self, call_id: str = "design-1") -> None:
+        self.record_agent(
+            "routing-test-designer", "S1 normal ... SCENARIOS: 3", call_id
+        )
+
+    def record_plan(
+        self, agent: str = "routing-planner", call_id: str = "plan-1"
+    ) -> None:
+        self.record_agent(agent, "1. Goal ... 2. Files ...", call_id)
+
+    def record_failed_edit(self, file_path: str) -> None:
+        """An edit that was refused or failed: the call and an error result."""
+        call_id = self.record_edit(file_path)
+        self.entries.append(self.tool_result(call_id, "denied", is_error=True))
+        self.write_transcript()
+
+    def record_edit(self, file_path: str) -> str:
+        call_id = f"edit-{len(self.entries)}"
         self.entries.append(
             {
                 "type": "assistant",
@@ -126,7 +179,7 @@ class ReviewGateTestCase(SandboxTestCase):
                     "content": [
                         {
                             "type": "tool_use",
-                            "id": f"edit-{len(self.entries)}",
+                            "id": call_id,
                             "name": "Edit",
                             "input": {
                                 "file_path": file_path,
@@ -139,6 +192,7 @@ class ReviewGateTestCase(SandboxTestCase):
             }
         )
         self.write_transcript()
+        return call_id
 
     def record_check(
         self,
@@ -303,14 +357,14 @@ class TestReviewOutcome(ReviewGateTestCase):
 
 
 class TestNeverTrapsTheSession(ReviewGateTestCase):
-    def test_after_two_requests_the_gate_gives_up_with_a_visible_notice(self) -> None:
+    def test_after_three_requests_the_gate_gives_up_with_a_visible_notice(self) -> None:
         (self.repo / "app.py").write_text("print('v2')\n", encoding="utf-8")
-        self.assertEqual(self.gate()["decision"], "block")
-        self.assertEqual(self.gate()["decision"], "block")
-        third = self.gate()
-        assert third is not None
-        self.assertNotIn("decision", third)
-        self.assertIn("did not approve this change", third["systemMessage"])
+        for _ in range(MAX_BLOCKS):
+            self.assertEqual(self.gate()["decision"], "block")
+        last = self.gate()
+        assert last is not None
+        self.assertNotIn("decision", last)
+        self.assertIn("did not approve this change", last["systemMessage"])
         self.assertIn(
             "review_gate_gave_up",
             (self.claude_dir / "model-profile" / "sync.log").read_text(),
@@ -318,8 +372,8 @@ class TestNeverTrapsTheSession(ReviewGateTestCase):
 
     def test_a_new_prompt_resets_the_counter(self) -> None:
         (self.repo / "app.py").write_text("print('v2')\n", encoding="utf-8")
-        self.gate()
-        self.gate()
+        for _ in range(MAX_BLOCKS):
+            self.gate()
         self.new_prompt("try again")
         (self.repo / "app.py").write_text("print('v3')\n", encoding="utf-8")
         self.assertEqual(self.gate()["decision"], "block")
@@ -343,7 +397,11 @@ class TestNeverTrapsTheSession(ReviewGateTestCase):
                 result = subprocess.run(
                     [sys.executable, "-I", str(PROFILE_CLI), "review-gate"],
                     input=stdin,
-                    env={**os.environ, "HOME": str(self.home)},
+                    env={
+                        **os.environ,
+                        "HOME": str(self.home),
+                        SCRATCH_ROOTS_ENV: str(self.scratch),
+                    },
                     capture_output=True,
                     text=True,
                     check=False,
@@ -378,6 +436,204 @@ class TestOutsideGit(ReviewGateTestCase):
         self.assertEqual(
             self.hook("review-gate", self.payload(cwd=str(self.plain))).stdout, ""
         )
+
+
+class TestEditsOutsideTheOpenedFolder(ReviewGateTestCase):
+    """The gate used to see only the git repository of the folder Claude was opened in."""
+
+    LONG_FILE = "".join(f"x{i} = {i}\n" for i in range(200))
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.other = self.home / "work" / "other"
+        self.other.mkdir()
+        self.other_repo = self.home / "work" / "other-repo"
+        self.other_repo.mkdir()
+        subprocess.run(["git", "-C", str(self.other_repo), "init", "-q"], check=True)
+
+    def edit_elsewhere(self, directory: Path, name: str, text: str = "x = 1\n") -> str:
+        path = directory / name
+        path.write_text(text, encoding="utf-8")
+        self.record_edit(str(path))
+        return str(path)
+
+    def test_a_file_in_another_folder_needs_a_review(self) -> None:
+        self.edit_elsewhere(self.other, "service.py")
+        reason = self.assert_blocks_for(self.gate(), "code-reviewer")
+        self.assertIn("service.py", reason)
+
+    def test_a_file_in_another_git_repo_needs_a_review(self) -> None:
+        self.edit_elsewhere(self.other_repo, "service.py")
+        self.assert_blocks_for(self.gate(), "code-reviewer")
+
+    def test_it_asks_for_checks_as_well_as_the_review(self) -> None:
+        self.edit_elsewhere(self.other, "service.py")
+        reason = self.assert_blocks_for(self.gate(), "code-reviewer")
+        self.assertIn("1. No passing test", reason)
+
+    def test_checked_and_reviewed_work_elsewhere_is_allowed(self) -> None:
+        self.edit_elsewhere(self.other, "service.py")
+        self.record_check()
+        self.record_review("code-reviewer", "VERDICT: APPROVE")
+        self.assertIsNone(self.gate())
+
+    def test_a_scratch_script_is_not_reviewed(self) -> None:
+        self.edit_elsewhere(self.scratch, "probe.py")
+        self.assertIsNone(self.gate())
+
+    def test_scratch_files_in_a_git_worktree_are_real_work(self) -> None:
+        worktree = self.scratch / "wt"
+        worktree.mkdir()
+        subprocess.run(["git", "-C", str(worktree), "init", "-q"], check=True)
+        self.edit_elsewhere(worktree, "service.py")
+        self.assert_blocks_for(self.gate(), "code-reviewer")
+
+    def test_a_deleted_new_scratch_folder_does_not_break_the_check(self) -> None:
+        self.record_edit(str(self.scratch / "gone" / "never-created.py"))
+        self.assertIsNone(self.gate())
+
+    def test_a_risky_file_elsewhere_gets_the_deep_reviewer(self) -> None:
+        self.edit_elsewhere(self.other, "billing.py")
+        self.assert_blocks_for(self.gate(), "deep-reasoner")
+
+    def test_a_large_file_elsewhere_gets_the_deep_reviewer(self) -> None:
+        self.edit_elsewhere(self.other, "big.py", self.LONG_FILE)
+        self.assert_blocks_for(self.gate(), "deep-reasoner")
+
+    def test_changes_in_both_places_are_all_listed(self) -> None:
+        (self.repo / "app.py").write_text("print('v2')\n", encoding="utf-8")
+        self.edit_elsewhere(self.other, "service.py")
+        reason = self.assert_blocks_for(self.gate(), "code-reviewer")
+        self.assertIn("app.py", reason)
+        self.assertIn("service.py", reason)
+        self.assertIn("2 file(s)", reason)
+
+    def test_an_absolute_path_inside_the_repo_is_not_counted_twice(self) -> None:
+        # Claude Code records every edit with an absolute path
+        (self.repo / "app.py").write_text("print('v2')\n", encoding="utf-8")
+        self.record_edit(str(self.repo / "app.py"))
+        reason = self.assert_blocks_for(self.gate(), "code-reviewer")
+        self.assertIn("1 file(s)", reason)
+
+    def test_edits_inside_the_repo_and_elsewhere_by_absolute_path(self) -> None:
+        (self.repo / "app.py").write_text("print('v2')\n", encoding="utf-8")
+        self.record_edit(str(self.repo / "app.py"))
+        self.edit_elsewhere(self.other, "service.py")
+        self.assertIn("2 file(s)", self.assert_blocks_for(self.gate(), "code-reviewer"))
+
+    def test_a_relative_edit_is_not_counted_twice(self) -> None:
+        (self.repo / "app.py").write_text("print('v2')\n", encoding="utf-8")
+        self.record_edit("app.py")
+        reason = self.assert_blocks_for(self.gate(), "code-reviewer")
+        self.assertIn("1 file(s)", reason)
+
+    def test_the_same_file_edited_twice_is_listed_once(self) -> None:
+        path = self.edit_elsewhere(self.other, "service.py")
+        self.record_edit(path)
+        self.assertIn("1 file(s)", self.assert_blocks_for(self.gate(), "code-reviewer"))
+
+    def test_a_secret_in_a_file_elsewhere_is_reported(self) -> None:
+        self.edit_elsewhere(
+            self.other, "deploy.sh", "export AWS=AKIAABCDEFGHIJKLMNOP\n"
+        )
+        reason = self.assert_blocks_for(self.gate(), "code-reviewer")
+        self.assertIn("(AWS access key)", reason)
+        self.assertIn("deploy.sh", reason)
+
+    def test_a_file_elsewhere_does_not_hide_a_secret_in_the_repo(self) -> None:
+        (self.repo / "app.py").write_text(
+            "KEY = 'AKIAABCDEFGHIJKLMNOP'\n", encoding="utf-8"
+        )
+        self.edit_elsewhere(self.other, "service.py")
+        reason = self.assert_blocks_for(self.gate(), "code-reviewer")
+        self.assertIn("app.py:1", reason)
+
+    def test_old_secrets_in_the_repo_are_not_blamed_on_this_task(self) -> None:
+        (self.repo / "legacy.py").write_text(
+            "KEY = 'AKIAABCDEFGHIJKLMNOP'\nvalue = 1\n", encoding="utf-8"
+        )
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "legacy file")
+        self.new_prompt("next task")
+        (self.repo / "legacy.py").write_text(
+            "KEY = 'AKIAABCDEFGHIJKLMNOP'\nvalue = 2\n", encoding="utf-8"
+        )
+        self.record_edit(str(self.repo / "legacy.py"))
+        self.edit_elsewhere(self.other, "service.py")
+        self.assertNotIn(
+            "AWS access key", self.assert_blocks_for(self.gate(), "code-reviewer")
+        )
+
+    def test_a_docs_only_edit_elsewhere_needs_no_check_but_a_review(self) -> None:
+        self.edit_elsewhere(self.other, "NOTES.md", "# notes\n")
+        reason = self.assert_blocks_for(self.gate(), "code-reviewer")
+        self.assertNotIn("No passing test", reason)
+
+    def test_without_a_snapshot_scratch_files_are_still_ignored(self) -> None:
+        plain = self.home / "notes"
+        plain.mkdir()
+        self.entries.append({"type": "user", "message": {"content": "edit"}})
+        self.write_transcript()
+        self.hook("snapshot", self.payload(cwd=str(plain)))
+        self.record_edit(str(self.scratch / "probe.py"))
+        self.assertEqual(
+            self.hook("review-gate", self.payload(cwd=str(plain))).stdout, ""
+        )
+
+
+class TestScratchRules(unittest.TestCase):
+    """Which folders hold throwaway files, on the functions themselves."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.home = Path(tempfile.mkdtemp(prefix="gate-scratch-"))
+        cls.tool = load_script(PROFILE_CLI, cls.home, "model_profile_scratch")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls.home, ignore_errors=True)
+
+    def setUp(self) -> None:
+        self.addCleanup(os.environ.pop, SCRATCH_ROOTS_ENV, None)
+        os.environ.pop(SCRATCH_ROOTS_ENV, None)
+
+    def test_the_system_temp_folder_is_scratch_by_default(self) -> None:
+        probe = Path(tempfile.gettempdir()) / "gate-probe-not-in-git.py"
+        self.assertTrue(self.tool.is_scratch_file(probe.resolve()))
+
+    def test_a_project_folder_is_not_scratch(self) -> None:
+        self.assertFalse(self.tool.is_scratch_file(Path.home() / "project" / "a.py"))
+
+    def test_the_setting_replaces_the_defaults(self) -> None:
+        os.environ[SCRATCH_ROOTS_ENV] = str(self.home / "mine")
+        self.assertFalse(
+            self.tool.is_scratch_file(
+                (Path(tempfile.gettempdir()) / "elsewhere.py").resolve()
+            )
+        )
+        self.assertTrue(
+            self.tool.is_scratch_file((self.home / "mine" / "x.py").resolve())
+        )
+
+    def test_an_empty_setting_means_nothing_is_scratch(self) -> None:
+        os.environ[SCRATCH_ROOTS_ENV] = ""
+        self.assertEqual(self.tool.scratch_roots(), ())
+
+    def test_relative_paths_belong_to_the_opened_folder(self) -> None:
+        self.assertEqual(self.tool.edits_outside_root(str(self.home), ["a.py"]), [])
+        self.assertEqual(self.tool.edits_outside_root(None, ["a.py"]), ["a.py"])
+
+    def test_the_same_file_twice_is_returned_once(self) -> None:
+        name = "/etc/hosts"
+        self.assertEqual(
+            self.tool.edits_outside_root(str(self.home), [name, name]), [name]
+        )
+
+    def test_a_path_inside_the_folder_is_not_outside(self) -> None:
+        inside = str(self.home / "src" / "a.py")
+        self.assertEqual(self.tool.edits_outside_root(str(self.home), [inside]), [])
+        self.assertFalse(self.tool.outside_root(str(self.home), inside))
+        self.assertTrue(self.tool.outside_root(str(self.home), "/etc/hosts"))
 
 
 class TestGateSecurity(ReviewGateTestCase):

@@ -70,7 +70,7 @@ payload_start="$(awk '/^@MARKER@$/ { print NR + 1; exit }' "$0")"
 
 unpack() {
   tail -n +"${payload_start}" "$0" \
-    | python3 -I -c 'import base64, sys; sys.stdout.buffer.write(base64.b64decode(sys.stdin.read(), validate=False))' \
+    | python3 -I -c 'import base64, sys; sys.stdout.buffer.write(base64.b64decode(sys.stdin.read(), validate=False))' 2>/dev/null \
     | tar -xzf - -C "$1" 2>/dev/null || fail "installer is damaged (payload cannot be unpacked)"
 }
 

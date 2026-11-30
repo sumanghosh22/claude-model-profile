@@ -28,6 +28,8 @@ EXPECTED_AGENTS = {
     "code-reviewer.md",
     "deep-reasoner.md",
     "log-reader.md",
+    "routing-planner.md",
+    "routing-test-designer.md",
 }
 COPIED_TREES = ("scripts", "src", "VERSION")
 
@@ -565,31 +567,33 @@ class TestUpgradeRefreshesAgentsAndSkills(InstallerTestCase):
         self.assertFalse(self.installed("skills").exists())
 
     def test_a_new_agent_is_added_and_removed_again_by_off(self) -> None:
-        source = self.repo / "src" / "agents" / "test-designer.md"
+        source = self.repo / "src" / "agents" / "extra-helper.md"
         source.write_text(
             (self.repo / "src" / self.REVIEWER)
             .read_text()
-            .replace("name: code-reviewer", "name: test-designer"),
+            .replace("name: code-reviewer", "name: extra-helper"),
             encoding="utf-8",
         )
         self.upgrade()
-        copy = self.installed("agents/test-designer.md")
+        copy = self.installed("agents/extra-helper.md")
         self.assertTrue(copy.is_file())
         self.assertEqual(
-            self.state()["installed_agents"]["test-designer.md"], sha256(copy)
+            self.state()["installed_agents"]["extra-helper.md"], sha256(copy)
         )
         self.assertEqual(self.run_profile("off").returncode, EXIT_OK)
         self.assertFalse(copy.exists())
 
     def test_a_new_agent_never_overwrites_a_file_of_yours_with_its_name(self) -> None:
-        mine = self.installed("agents/test-designer.md")
+        mine = self.installed("agents/extra-helper.md")
         mine.write_text("mine", encoding="utf-8")
-        (self.repo / "src" / "agents" / "test-designer.md").write_text(
+        (self.repo / "src" / "agents" / "extra-helper.md").write_text(
             "shipped", encoding="utf-8"
         )
         self.upgrade()
         self.assertEqual(mine.read_text(), "mine")
-        self.assertNotIn("test-designer.md", self.state()["installed_agents"])
+        self.assertNotIn("extra-helper.md", self.state()["installed_agents"])
+        log = self.installed("model-profile/sync.log").read_text()
+        self.assertIn("shipped_file_name_taken", log)
 
     def test_a_new_skill_never_enters_a_folder_of_yours_with_its_name(self) -> None:
         mine = self.installed("skills/careful-work")
@@ -649,7 +653,22 @@ class TestUpgradeRefreshesAgentsAndSkills(InstallerTestCase):
                 text = self.installed(f"agents/{name}.md").read_text()
                 self.assertIn("scenario coverage is mandatory", text.lower())
                 self.assertIn("`NO TEST`", text)
+                self.assertIn("VERDICT: APPROVE", text)
+                self.assertIn("VERDICT: CHANGES REQUIRED", text)
                 self.assertIn("effort: high", text)
+
+
+class TestUninstallTidiesPerConversationFiles(InstallerTestCase):
+    def test_state_and_lock_files_are_removed_and_the_folder_pruned(self) -> None:
+        self.assertEqual(self.run_installer("--enable").returncode, EXIT_OK)
+        review = self.installed("model-profile/review")
+        review.mkdir(parents=True, exist_ok=True)
+        (review / "chat-1.json").write_text("{}", encoding="utf-8")
+        (review / "chat-1.lock").write_text("", encoding="utf-8")
+        result = self.run_installer("uninstall")
+        self.assertEqual(result.returncode, EXIT_OK, result.stderr)
+        self.assertFalse(review.exists())
+        self.assertFalse(self.installed("model-profile/state.json").exists())
 
 
 class TestUpgradeMovesEarlierDefaults(InstallerTestCase):

@@ -2,7 +2,7 @@
 
 import json
 
-from test_review_gate import ReviewGateTestCase
+from test_review_gate import MAX_BLOCKS, ReviewGateTestCase
 
 APPROVE = "VERDICT: APPROVE"
 # Built from parts so this test file never contains a scannable credential itself.
@@ -90,8 +90,8 @@ class TestEvidenceGate(ReviewGateTestCase):
 
     def test_give_up_notice_names_what_is_missing(self) -> None:
         self.record_review("code-reviewer", APPROVE)
-        self.gate()
-        self.gate()
+        for _ in range(MAX_BLOCKS):
+            self.gate()
         notice = self.gate()
         assert notice is not None
         self.assertIn("no passing check run was seen", notice["systemMessage"])

@@ -6,4 +6,5 @@ Routing standards (active while model routing is on):
 - Fix only what was asked, but at the highest standard.
 - Security by default: validate all inputs and external data, prevent injection and XSS, never hard-code secrets, and flag any vulnerability you notice.
 - Every final answer says what you verified and how, and what you did not verify. Never present something you inferred or assumed as fact.
-- Test every scenario, none skipped: the normal path, boundaries, invalid input, failures, concurrency, security, backward compatibility and each bug fixed. List them, write a test for each, run them all, and report any you could not test.
+- Before the first code edit of a task, call the routing-planner agent (Opus) and follow its plan.
+- Test every scenario, none skipped: after the code, call the routing-test-designer agent (Opus), write one test per scenario it lists, run them all, and report any you could not test.

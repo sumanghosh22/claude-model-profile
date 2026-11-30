@@ -220,8 +220,16 @@ PROMPT_START_COMMAND = (
 REVIEW_GATE_COMMAND = (
     'python3 -I "$HOME/.claude/bin/model-profile" review-gate 2>/dev/null || true'
 )
+PLAN_GATE_COMMAND = (
+    'python3 -I "$HOME/.claude/bin/model-profile" plan-gate 2>/dev/null || true'
+)
+OFF_NOTICE_COMMAND = (
+    'python3 -I "$HOME/.claude/bin/model-profile" off-notice 2>/dev/null || true'
+)
+OFF_NOTICE_EVENTS = ("SessionStart", "UserPromptSubmit")
 EXPECTED_HOOKS = {
     "PostModelSwitch": (SYNC_COMMAND,),
+    "PreToolUse": (PLAN_GATE_COMMAND,),
     "SessionStart": (SYNC_COMMAND, CONTEXT_COMMAND),
     "UserPromptSubmit": (PROMPT_START_COMMAND,),
     "Stop": (REVIEW_GATE_COMMAND,),
@@ -237,7 +245,7 @@ STANDARDS_RULES = (
     "Every final answer says what you verified and how, and what you did not verify.",
     "Test every scenario, none skipped:",
 )
-MAX_STANDARDS_WORDS = 160
+MAX_STANDARDS_WORDS = 200
 USER_HOOKS = {
     "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "echo mine"}]}],
     "Stop": [{"matcher": "", "hooks": [{"type": "command", "command": "echo stop"}]}],
@@ -276,6 +284,14 @@ class TestAutoOffHooks(SandboxTestCase):
             for event in EXPECTED_HOOKS
         }
         self.assertEqual(ours, EXPECTED_HOOKS)
+        events_with_ours = {
+            event
+            for event, groups in hooks.items()
+            for group in groups
+            for hook in group["hooks"]
+            if "model-profile" in hook["command"]
+        }
+        self.assertEqual(events_with_ours, set(EXPECTED_HOOKS), "no stray hook events")
 
     def test_standards_hook_runs_once_per_conversation_not_on_every_prompt(
         self,
@@ -576,7 +592,14 @@ class TestSync(SandboxTestCase):
             BASELINE_SETTINGS["effortLevel"],
             "effort goes back",
         )
-        self.assertNotIn("hooks", settings)
+        # every routing hook is gone; only the notice that says routing is off remains
+        self.assertEqual(
+            {
+                event: [h["command"] for g in groups for h in g["hooks"]]
+                for event, groups in settings["hooks"].items()
+            },
+            {event: [OFF_NOTICE_COMMAND] for event in OFF_NOTICE_EVENTS},
+        )
         self.assertFalse(self.state_path.exists())
         self.assertEqual(self.installed_agent_names(), [])
         self.assertIn("profile: OFF", self.run_cli("status").stdout)
@@ -631,7 +654,20 @@ class TestSync(SandboxTestCase):
         self.write_settings({**self.read_settings(), "model": "opus"})
         self.sync()
         settings = self.read_settings()
-        self.assertEqual(settings["hooks"], USER_HOOKS)
+        for event, groups in USER_HOOKS.items():
+            self.assertEqual(
+                settings["hooks"][event][: len(groups)], groups, "yours come first"
+            )
+        ours = [
+            hook["command"]
+            for groups in settings["hooks"].values()
+            for group in groups
+            for hook in group["hooks"]
+            if "model-profile" in hook["command"]
+        ]
+        self.assertEqual(
+            ours, [OFF_NOTICE_COMMAND] * len(OFF_NOTICE_EVENTS), "no routing hook left"
+        )
         self.assertEqual(settings["permissions"], BASELINE_SETTINGS["permissions"])
 
     def test_sync_never_fails_the_session(self) -> None:
@@ -1188,6 +1224,8 @@ EXPECTED_ROLE_EFFORT = {
     "log-reader": "low",
     "deep-reasoner": "high",
     "code-reviewer": "high",
+    "routing-planner": "high",
+    "routing-test-designer": "high",
 }
 
 
@@ -1275,7 +1313,14 @@ class TestShippedAgentDefinitions(unittest.TestCase):
     def test_expected_agents_exist(self) -> None:
         self.assertEqual(
             [p.stem for p in self.agent_files],
-            ["Explore", "code-reviewer", "deep-reasoner", "log-reader"],
+            [
+                "Explore",
+                "code-reviewer",
+                "deep-reasoner",
+                "log-reader",
+                "routing-planner",
+                "routing-test-designer",
+            ],
         )
 
     def test_frontmatter_is_valid_for_every_agent(self) -> None:
@@ -1311,6 +1356,8 @@ class TestShippedAgentDefinitions(unittest.TestCase):
                 "log-reader": "haiku",
                 "deep-reasoner": "opus",
                 "code-reviewer": "opus",
+                "routing-planner": "opus",
+                "routing-test-designer": "opus",
             },
         )
 

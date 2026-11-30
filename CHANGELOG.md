@@ -2,6 +2,33 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](https://semver.org/).
 
+## [1.13.0] - 2026-11-30
+
+### Added
+- **Opus plans before any code is written.** A new `PreToolUse` hook refuses the first code edit of a task until an Opus plan exists: the new `routing-planner` agent, an earlier `deep-reasoner` analysis, or a plan approved in plan mode. A plan counts only once its answer is back and the call was not run in the background, so an edit cannot start in parallel with its own plan. Docs and throwaway scratch files are exempt. Refusals are counted per assistant message (edits sent together are one attempt); after 3 the gate lets work continue and says so once. A missing or unreadable transcript, a busy lock or any error never blocks an edit.
+- **Opus designs the tests.** A new `routing-test-designer` agent lists every scenario (normal path, boundaries, invalid input, every failure path, concurrency, security, backward compatibility, regressions) with the expected result and a suggested test name, ending with a `SCENARIOS:` line. The review gate asks for it when code files changed (not for tests-only or docs-only changes), before the checks and the review, and tells Claude to give the reviewer the table. Both reviewers compare their own scenario list with it; a scenario with no test is a major finding.
+- **Reviews cover what changed after them.** A review given before later edits (for example the tests written after the design) no longer counts; approval needs `VERDICT: APPROVE`, a result with no verdict is not an approval, and a review that failed or ran in the background is not a review.
+- **A clear notice when routing is off.** After you choose a model with `/model`, routing switches itself off and, until now, nothing said so. A separate `off-notice` hook, registered at that moment (automatic off removes every routing hook), tells each conversation once, at its start or on its first message. `on`, a deliberate `off` and uninstall remove it.
+- The standards now state the workflow: plan with `routing-planner`, build, design tests with `routing-test-designer`, review.
+
+### Fixed
+- **The review gate missed most of the work.** It judged "files changed" from the git repository of the folder Claude was opened in, so edits in any other folder or repository (other projects, worktrees under /tmp, folders without git) were never reviewed. In 7 days of the author's real use: 1,212 code-editing turns, 16 reviewed by Opus, plan mode used in 9. The gate now counts every file edited in any folder, including its secret scan and size, except throwaway scratch files in temp folders no git repository tracks (`CLAUDE_MODEL_PROFILE_SCRATCH_ROOTS` changes which folders those are) and Claude Code's own data (memory notes, plan files, task lists).
+- Edits that were refused or failed are no longer counted as changes. A file edited in another git repository is scanned only for the lines added, not its old content. Rules that look at a path (risky name, test file, fixture) use the path inside the project, so a parent folder called `auth/` or `tests/` no longer decides them. One file spelled two ways is listed once. Special files (named pipes, devices) and files over 8 MiB cannot hold a hook. One path outside the repository used to make git refuse the whole diff; fixed. `requirements.txt` and `CMakeLists.txt` are no longer treated as documents.
+- The gate gives up after 3 requests (was 2), since it now covers design, checks, review and a fix round.
+- **A review by `deep-reasoner` can now approve.** It is picked for risky or large changes but was never told to write the `VERDICT:` line the gate reads; its prompt and the gate's request now both ask for it. A quoted earlier verdict no longer wins over the final one (the last `VERDICT:` line counts, in any case), and the usage scorecard now uses the same approval rule as the gate.
+- Writing a memory note, plan file or scratch script after a review no longer makes the gate ask for another review or another check.
+- Each conversation has its own small lock for its state file, and the transcript is read before the lock is taken, so a long task in one conversation can never delay or skip the plan gate in another. The Stop gate's state writes use the same lock.
+- `/model-profile off` typed after routing went off by itself now also stops the notices (it used to say "already OFF" and leave the notice hook behind). A damaged conversation file can no longer hide the "Routing switched OFF" message.
+- A one-line edit to a long file in another repository is sized by the lines changed, not the file length. File names with spaces, `diff.mnemonicPrefix` or `diff.noprefix` repositories and glob characters in names no longer make old content look newly added. Names such as `dev-requirements.txt`, `requirements/base.txt`, `notice_service.py` or `authors.py` are no longer treated as documents. Uninstall removes the per-conversation lock files.
+- `status` reports the plan-gate hook as missing when it sits in a hook group for other tools (where it would never fire), and `repair` moves it.
+- The installer's unpack step no longer prints a harmless Python "BrokenPipe" message while reporting a damaged file.
+
+### Notes
+- Edits made through shell commands (`sed`, scripts) are not seen by the plan gate or the transcript check.
+- The plan must be in the same task (message) as the edit. After "yes, go ahead" in a new message, Claude calls the planner again; that costs one extra Opus call.
+- The agents are named `routing-planner` and `routing-test-designer` so they can never collide with an agent of your own. A shipped agent whose name you already use is skipped and logged.
+- Upgrading installs the two new agents and registers the new hook automatically; teammates on 1.11.0 or later get it within a day.
+
 ## [1.12.0] - 2026-11-26
 
 ### Changed
