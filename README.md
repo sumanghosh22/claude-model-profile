@@ -6,7 +6,7 @@
 
 **The right Claude model for each job, and no code change called "done" until it is planned, tested and reviewed, or you are told what is missing.**
 
-A profile for [Claude Code](https://claude.com/claude-code). Opus thinks, Sonnet builds, Haiku searches. Your commands and habits stay the same.
+A profile for [Claude Code](https://claude.com/claude-code). Opus thinks, Sonnet builds, Haiku searches, so the cheaper models do most of the work. Your commands and habits stay the same.
 
 ## Install
 
@@ -57,7 +57,12 @@ Choosing a model with `/model` switches routing off and keeps your choice.
 
 ## Cost
 
-Sonnet and Haiku do most of the work, which is where the savings come from. The Opus plan, test design and review add tokens to every code change. That is the price of the safety net.
+Built to spend less on routine work:
+
+- **Cheaper models do the bulk.** Sonnet writes the code, Haiku searches and reads logs. Opus is used where a mistake costs most: plans, test design, reviews.
+- **Questions stay light.** They get no plan, test design or review.
+- **Thinking is sized by a local check.** No model call, no extra tokens. Only hard tasks get more.
+- **The safety net costs tokens.** The Opus plan, test design and review add to every code change.
 
 ## Privacy and safety
 

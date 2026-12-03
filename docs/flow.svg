@@ -40,5 +40,5 @@
 <text x="826.0" y="212" text-anchor="middle" font-size="19" font-weight="600" fill="#f4f4f6">Review</text>
 <text x="826.0" y="234" text-anchor="middle" font-size="14" fill="#a78bfa">Opus</text>
 </g>
-<text x="480.0" y="288" text-anchor="middle" font-size="14" fill="#9aa0ae"><tspan fill="#2dd4bf" font-weight="600">Haiku</tspan> searches the code and reads logs  ·  Hard tasks get more thinking  ·  Secrets are caught</text>
+<text x="480.0" y="288" text-anchor="middle" font-size="14" fill="#9aa0ae"><tspan fill="#fb923c" font-weight="600">Sonnet</tspan> and <tspan fill="#2dd4bf" font-weight="600">Haiku</tspan> do most of the work  ·  <tspan fill="#a78bfa" font-weight="600">Opus</tspan> only where a mistake costs most</text>
 </g></svg>
