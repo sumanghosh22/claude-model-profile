@@ -1,5 +1,7 @@
 # Claude Model Profile
 
+<p align="center"><img src="https://raw.githubusercontent.com/sumanghosh22/claude-model-profile/main/docs/flow.svg" alt="Opus plans, Sonnet builds, Opus designs tests, tests run, Opus reviews" width="900"></p>
+
 > Unofficial. Not affiliated with or endorsed by Anthropic.
 
 **The right Claude model for each job, and no code change called "done" until it is planned, tested and reviewed, or you are told what is missing.**
