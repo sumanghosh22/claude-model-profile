@@ -1,12 +1,17 @@
 # Claude Model Profile
 
-<p align="center"><img src="https://raw.githubusercontent.com/sumanghosh22/claude-model-profile/main/docs/flow.svg" alt="Opus plans, Sonnet builds, Opus designs tests, tests run, Opus reviews" width="900"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/sumanghosh22/claude-model-profile/main/docs/flow.svg?v=3" alt="Cost-aware routing: Opus plans, Sonnet builds, Opus designs tests, tests run, Opus reviews" width="900"></p>
+
+**Cost-aware model routing for [Claude Code](https://claude.com/claude-code). Cheaper models do the bulk of the work, and Opus checks it.**
+
+- **Sonnet writes the code, Haiku searches and reads logs.** Opus is used only where a mistake costs most: plans, test design, reviews.
+- **Questions stay light.** They get no plan, test design or review.
+- **Thinking is sized by a local check.** No model call, no extra tokens. Only hard tasks get more.
+- **The safety net costs tokens.** The Opus plan, test design and review add to every code change.
+
+No change is called "done" until it is planned, tested and reviewed, or you are told what is missing. Your commands and habits stay the same.
 
 > Unofficial. Not affiliated with or endorsed by Anthropic.
-
-**The right Claude model for each job, and no code change called "done" until it is planned, tested and reviewed, or you are told what is missing.**
-
-A profile for [Claude Code](https://claude.com/claude-code). Opus thinks, Sonnet builds, Haiku searches, so the cheaper models do most of the work. Your commands and habits stay the same.
 
 ## Install
 
@@ -32,7 +37,7 @@ Options: `--extract DIR` (read the source, install nothing), `--friendly`, `stat
 For a code change you ask for, Claude follows this order:
 
 ```
-Opus plans  →  Sonnet builds  →  Opus designs tests  →  tests run  →  Opus reviews  →  fix, review again
+Opus plans → Sonnet builds → Opus designs tests → tests run → Opus reviews
 ```
 
 - **Only your work is reviewed.** Files that arrive by `git pull`, merge, rebase or checkout are not counted as your work (conflicts you resolve are). If git history cannot tell, everything is counted.
@@ -54,15 +59,6 @@ How each part works: [docs/HOW-IT-WORKS.md](https://github.com/sumanghosh22/clau
 | Fix a wrong model | `/model-profile repair`, then restart |
 
 Choosing a model with `/model` switches routing off and keeps your choice.
-
-## Cost
-
-Built to spend less on routine work:
-
-- **Cheaper models do the bulk.** Sonnet writes the code, Haiku searches and reads logs. Opus is used where a mistake costs most: plans, test design, reviews.
-- **Questions stay light.** They get no plan, test design or review.
-- **Thinking is sized by a local check.** No model call, no extra tokens. Only hard tasks get more.
-- **The safety net costs tokens.** The Opus plan, test design and review add to every code change.
 
 ## Privacy and safety
 

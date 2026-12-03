@@ -7,7 +7,7 @@
 <rect x="0.5" y="0.5" width="959" height="339" rx="20" fill="none" stroke="#2a2d38"/>
 <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
 <text x="480.0" y="72" text-anchor="middle" font-size="36" font-weight="700" fill="#f4f4f6">Claude Model Profile</text>
-<text x="480.0" y="106" text-anchor="middle" font-size="17" fill="#9aa0ae">The right model for each job. No change called done until it is tested and reviewed.</text>
+<text x="480.0" y="106" text-anchor="middle" font-size="17" fill="#9aa0ae">Cost-aware routing: cheaper models do the bulk, Opus checks the work.</text>
 <rect x="440.0" y="120" width="80" height="3" rx="1.5" fill="url(#ln)"/>
 <g transform="translate(10 0)">
 <rect x="40" y="150" width="148" height="96" rx="14" fill="#1a1d27" stroke="#a78bfa" stroke-opacity="0.55"/>
@@ -40,5 +40,5 @@
 <text x="826.0" y="212" text-anchor="middle" font-size="19" font-weight="600" fill="#f4f4f6">Review</text>
 <text x="826.0" y="234" text-anchor="middle" font-size="14" fill="#a78bfa">Opus</text>
 </g>
-<text x="480.0" y="288" text-anchor="middle" font-size="14" fill="#9aa0ae"><tspan fill="#fb923c" font-weight="600">Sonnet</tspan> and <tspan fill="#2dd4bf" font-weight="600">Haiku</tspan> do most of the work  ·  <tspan fill="#a78bfa" font-weight="600">Opus</tspan> only where a mistake costs most</text>
+<text x="480.0" y="288" text-anchor="middle" font-size="14" fill="#9aa0ae">No change called done until it is planned, tested and reviewed</text>
 </g></svg>
