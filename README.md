@@ -1,17 +1,4 @@
-# Claude Model Profile
-
-<p align="center"><img src="https://raw.githubusercontent.com/sumanghosh22/claude-model-profile/main/docs/flow.svg?v=3" alt="Cost-aware routing: Opus plans, Sonnet builds, Opus designs tests, tests run, Opus reviews" width="900"></p>
-
-**Cost-aware model routing for [Claude Code](https://claude.com/claude-code). Cheaper models do the bulk of the work, and Opus checks it.**
-
-- **Sonnet writes the code, Haiku searches and reads logs.** Opus is used only where a mistake costs most: plans, test design, reviews.
-- **Questions stay light.** They get no plan, test design or review.
-- **Thinking is sized by a local check.** No model call, no extra tokens. Only hard tasks get more.
-- **The safety net costs tokens.** The Opus plan, test design and review add to every code change.
-
-No change is called "done" until it is planned, tested and reviewed, or you are told what is missing. Your commands and habits stay the same.
-
-> Unofficial. Not affiliated with or endorsed by Anthropic.
+<p align="center"><img src="https://raw.githubusercontent.com/sumanghosh22/claude-model-profile/main/docs/overview.jpg" alt="Claude Model Profile. Cost-aware routing: cheaper models do the bulk, Opus checks the work. Opus plans, Sonnet builds, Opus designs tests, tests run, Opus reviews. Sonnet for the bulk: writes code, searches logs and handles routine tasks. Opus for the tricky parts: plans, designs and reviews when it matters most. Local checks keep quality high. No change is called done until it is planned, tested and reviewed, or you are told what is missing. Unofficial, not affiliated with or endorsed by Anthropic." width="900"></p>
 
 ## Install
 
