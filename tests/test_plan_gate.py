@@ -22,6 +22,7 @@ DENY = "deny"
 MAX_DENIALS = 3
 PLAN_MARKER = "no code is edited before an Opus plan exists"
 DESIGN_NEEDED = "No Opus test design was seen"
+PARALLEL_TEST_LOCK_WAIT_SECONDS = 120
 
 
 class PlanGateTestCase(ReviewGateTestCase):
@@ -865,6 +866,10 @@ class TestStateWrites(PlanGateTestCase):
         from paths import PROFILE_CLI
 
         tool = load_script(PROFILE_CLI, self.home, "model_profile_state")
+        # The shipped 1 s wait is a deliberate fail-open for hooks. 24 simultaneous writers on a
+        # slow CI runner can outlast it, so this test gives the lock enough time to prove the
+        # locking itself; the busy-lock fallback has its own test.
+        tool.HOOK_STATE_LOCK_WAIT_SECONDS = PARALLEL_TEST_LOCK_WAIT_SECONDS
         state_path = self.claude_dir / "model-profile" / "review" / "parallel.json"
         keys = [f"key{n}" for n in range(24)]
         threads = [
