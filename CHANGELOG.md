@@ -2,6 +2,21 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](https://semver.org/).
 
+## [1.13.1] - 2026-12-03
+
+The flow (Opus plans, Sonnet builds, Opus designs every test, Opus reviews, fix, review again) now runs only for work you asked Claude to do.
+
+### Fixed
+- **A `git pull` no longer starts a review.** Files that arrive by pull, merge, rebase, checkout, switch, reset or cherry-pick are not your task's work. The gate now reads HEAD's reflog and counts only the commits made during the task, what is left uncommitted, and files the task itself edited. A merge commit counts only for the files it resolved (combined diff). A pull alone changes nothing to review and spends no review request. If git cannot tell (no reflog, expired entries, more than 20 own steps), the gate falls back to counting everything, as before. A state file holding a malformed or option-like commit id is ignored and never reaches git.
+- **A finished background agent no longer reads as a new task.** Agent calls run in the background: the call's own result is only a "launched" stub, and the real report arrives later as a message. The gate used to treat the stub as a finished review or plan, and every report as a new prompt that reset the review counter, so Claude was told to review again and again. The stub is now ignored; the real report is matched to its call by agent id. While a reviewer or test designer is still running the gate waits instead of asking again (and spends no request). A report or task notification no longer starts a new task, resets the state or triggers triage. This includes the notification row Claude Code writes when the main agent is idle: it is a plain user row with no `isMeta` flag, recognised by its origin (found in the Opus review; real transcripts were checked).
+- **A conflict you fix during a rebase, cherry-pick or `pull --rebase` is still reviewed.** The replayed steps are not your commits, but a file you edited in the task that shows up in them counts.
+- **A review round stays inside your task.** The review request now says: the review covers every file the task changed, the reviewer may read other files for context, fix only findings your change caused; a finding in any other file goes in the final answer for you to decide and is never edited.
+- Reading the reflog never runs a signature program (`--no-show-signature`), whatever the repository's `log.showSignature` and `gpg.program` say.
+
+### Notes
+- Known limits: edits made only through shell commands before a message you type mid-task are not seen; a file edited and committed before such a message is not counted; a rebase whose conflicts are fixed only by shell commands is not counted; the reflog read can take up to 42 git calls of 5 seconds each in the worst case; a task that edited a file and then replays more than 20 commits (rebase, cherry-pick range) falls back to counting everything; a file edited and later undone that upstream also changed is counted when a rebase replays it (over-reports, never under-reports); a message you type that begins with an automatic marker (`<agent-message`, `<task-notification>`) is treated as automatic; more than 2,000 dirty files are not tracked individually.
+- The reflog is read in memory; only counts, never paths or commit subjects, are logged.
+
 ## [1.13.0] - 2026-11-30
 
 ### Added

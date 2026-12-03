@@ -245,6 +245,22 @@ STATUS_PATH_OFFSET = 3
 FINGERPRINT_MAX_FILES = 2000
 HASH_MAX_BYTES = 2 * 1024 * 1024
 NUMSTAT_MAX_PATHS = 200
+# HEAD's reflog tells a commit made in the task from history that arrived by pull, merge, rebase,
+# checkout or reset; past these limits the gate counts everything, as it always did
+REFLOG_MAX_ENTRIES = 200
+OWN_STEP_DIFF_MAX = 20
+GIT_OBJECT_ID_PATTERN = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+REFLOG_FIELD_SEPARATOR = "\x1f"
+INCOMING_REFLOG_ACTIONS = frozenset(
+    {"pull", "merge", "rebase", "checkout", "switch", "reset", "cherry-pick"}
+)
+MERGE_COMMIT_SUBJECT = (
+    "commit (merge)"  # finishes a merge; only conflict fixes are the task's
+)
+# incoming steps that replay commits one by one; a conflict the task fixed by editing shows up in
+# the replayed commit, so the files it edited are looked for there
+REPLAY_REFLOG_ACTIONS = frozenset({"rebase", "cherry-pick"})
+PULL_REBASE_FLAG = "--rebase"
 LINE_COUNT_CAP = 100_000
 TRANSCRIPT_LINE_MAX_CHARS = 4 * 1024 * 1024
 MAX_REVIEW_BLOCKS_PER_TASK = 3
@@ -306,6 +322,13 @@ SCENARIO_REVIEW_NOTE = (
     "in your brief, and add a test for every NO TEST scenario the reviewer marks as a major "
     "finding"
 )
+# Without this, a review round tends to "fix" neighbouring files the user never asked about.
+REVIEW_SCOPE_NOTE = (
+    "Stay inside this task: the review covers every file this task changed (the full `git diff`) "
+    "and the reviewer may read other files for context, but fix only findings your change "
+    "caused; a finding in any other file goes in your final answer for the user to decide, it is "
+    "never edited"
+)
 FILE_EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
 # Throwaway files (scratch scripts) live in temp folders; edits there never need a review unless
 # a git repository tracks them (a worktree under /tmp is real work). Tests point this elsewhere.
@@ -314,6 +337,23 @@ DEFAULT_SCRATCH_ROOTS = ("/tmp", "/private/tmp", "/var/folders", "/private/var/f
 CHANGES_REQUIRED_MARKER = "VERDICT: CHANGES REQUIRED"
 APPROVE_MARKER = "VERDICT: APPROVE"
 DESIGN_MARKER = "SCENARIOS:"
+# Claude Code can run an Agent call asynchronously: the call answers at once with a "launched"
+# stub and the real report arrives later as a queued message whose origin names the agent
+ASYNC_STUB_PATTERN = re.compile(r"^\s*Async agent launched", re.IGNORECASE)
+AGENT_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
+# no closing boundary would cut a longer id to its first 64 characters and wait for it for ever
+STUB_AGENT_ID_PATTERN = re.compile(r"agentId:\s*([A-Za-z0-9_-]{1,64})(?![A-Za-z0-9_-])")
+TASK_ID_PATTERN = re.compile(r"<task-id>([A-Za-z0-9_-]{1,64})</task-id>")
+QUEUED_COMMAND_TYPE = "queued_command"
+PEER_ORIGIN_KIND = "peer"
+NOTIFICATION_ORIGIN_KIND = "task-notification"
+AUTOMATIC_ORIGIN_KINDS = frozenset({PEER_ORIGIN_KIND, NOTIFICATION_ORIGIN_KIND})
+# messages the harness delivers on its own (an agent's report, a finished task); they run the
+# prompt hooks like a typed prompt but start no new task
+AUTOMATIC_PROMPT_PATTERN = re.compile(
+    r"(?:Another Claude session sent a message(?: while you were working)?:\s*)?"
+    r'(?:<agent-message from="[A-Za-z0-9_-]{1,64}">|<task-notification>|\[SYSTEM NOTIFICATION)'
+)
 # the transcript of a long session can be over a gigabyte; a task is only its tail
 TURN_TAIL_START_BYTES = 2 * 1024 * 1024
 TURN_TAIL_GROWTH = 4
@@ -1345,6 +1385,10 @@ class TreeFingerprint:
             isinstance(root, str) and isinstance(head, str) and isinstance(files, dict)
         ):
             return None
+        # the state file is read back later and its head goes to git: only a real object id (or
+        # none, in a repository without commits) is accepted, so it can never act as an option
+        if head and GIT_OBJECT_ID_PATTERN.fullmatch(head) is None:
+            return None
         if not all(isinstance(k, str) and isinstance(v, str) for k, v in files.items()):
             return None
         return TreeFingerprint(root, head, files)
@@ -1365,9 +1409,9 @@ def tree_fingerprint(directory: str) -> TreeFingerprint | None:
     return TreeFingerprint(root, head, {p: file_digest(Path(root) / p) for p in paths})
 
 
-def changed_paths(before: TreeFingerprint, after: TreeFingerprint) -> set[str]:
-    """Files whose content changed between two fingerprints, including commits made since."""
-    changed = {
+def dirty_changed_paths(before: TreeFingerprint, after: TreeFingerprint) -> set[str]:
+    """Uncommitted files whose content differs between two fingerprints."""
+    return {
         path
         for path in set(before.files) | set(after.files)
         if before.files.get(path) != after.files.get(path)
@@ -1377,12 +1421,172 @@ def changed_paths(before: TreeFingerprint, after: TreeFingerprint) -> set[str]:
             and before.files.get(path) == file_digest(Path(after.root) / path)
         )
     }
-    if before.head and after.head and before.head != after.head:
-        committed = run_git(
-            after.root, "diff", "--name-only", "-z", before.head, after.head
+
+
+def git_names(root: str, *args: str) -> set[str] | None:
+    """The file names a git command lists (NUL separated); None when git failed."""
+    output = run_git(root, *args)
+    if output is None:
+        return None
+    return {name for name in output.split("\0") if name}
+
+
+def reflog_action(subject: str) -> str:
+    """The command a reflog subject records: "pull --rebase (pick): x" is "pull"."""
+    return subject.split(":", 1)[0].split(" ", 1)[0].strip().lower()
+
+
+def is_replay_step(subject: str) -> bool:
+    """True for a reflog step that replays a commit: a rebase, a cherry-pick, a pull --rebase."""
+    action = reflog_action(subject)
+    if action in REPLAY_REFLOG_ACTIONS:
+        return True
+    return action == "pull" and PULL_REBASE_FLAG in subject.split(":", 1)[0]
+
+
+def step_paths(root: str, previous: str, current: str, subject: str) -> set[str] | None:
+    """Files one reflog step changed; a merge commit only for the files it resolved."""
+    if subject.startswith(MERGE_COMMIT_SUBJECT):
+        return git_names(
+            root,
+            "diff-tree",
+            "-r",
+            "--cc",
+            "--name-only",
+            "-z",
+            "--no-commit-id",
+            current,
         )
-        changed |= {p for p in (committed or "").split("\0") if p}
-    return changed
+    return git_names(root, "diff", "--name-only", "-z", previous, current)
+
+
+def own_commit_paths(
+    root: str,
+    before_head: str,
+    after_head: str,
+    edited: frozenset[str] = frozenset(),
+) -> set[str] | None:
+    """Files changed by commits made since `before_head`, not by history that arrived.
+
+    Reads HEAD's reflog: every step from `before_head` to `after_head` is a commit made here, or
+    a pull, merge, rebase, checkout, switch, reset or cherry-pick that brought other people's
+    work (or moved to it). Only the first kind counts; a merge commit counts only for the files
+    it resolved. A step that replays commits (rebase, cherry-pick, pull --rebase) counts for the
+    files the task edited itself (`edited`): that is how a conflict it fixed shows up. None means
+    "cannot tell": the caller then counts everything.
+    """
+    if not (
+        GIT_OBJECT_ID_PATTERN.fullmatch(before_head)
+        and GIT_OBJECT_ID_PATTERN.fullmatch(after_head)
+    ):
+        return None
+    log = run_git(
+        root,
+        "log",
+        "-g",
+        "-z",
+        "--no-show-signature",  # a repository config must not make the walk run gpg
+        f"-n{REFLOG_MAX_ENTRIES}",
+        f"--format=%H{REFLOG_FIELD_SEPARATOR}%gs",
+        "HEAD",
+    )
+    if log is None:
+        return None
+    steps: list[
+        tuple[str, str]
+    ] = []  # newest first: (HEAD after the step, its subject)
+    for record in log.split("\0"):
+        if not record.strip():
+            continue
+        # split before trimming: the separator is whitespace to str.strip(), and a reflog entry
+        # may have an empty subject (the first entry of a linked worktree)
+        head, separator, subject = record.partition(REFLOG_FIELD_SEPARATOR)
+        head = head.strip()
+        if not separator or not GIT_OBJECT_ID_PATTERN.fullmatch(head):
+            return None
+        steps.append((head, subject))
+    if not steps or steps[0][0] != after_head:
+        return None
+    start = next((i for i, (head, _) in enumerate(steps) if head == before_head), None)
+    if start is None:
+        return None
+    own: list[tuple[str, str, str]] = []
+    replayed: list[tuple[str, str, str]] = []
+    for i in range(start):
+        step = (steps[i + 1][0], steps[i][0], steps[i][1])
+        if reflog_action(step[2]) not in INCOMING_REFLOG_ACTIONS:
+            own.append(step)
+        elif edited and is_replay_step(step[2]):
+            replayed.append(step)
+    if len(own) > OWN_STEP_DIFF_MAX or len(replayed) > OWN_STEP_DIFF_MAX:
+        return None
+    paths: set[str] = set()
+    for previous, current, subject in own:
+        names = step_paths(root, previous, current, subject)
+        if names is None:
+            return None
+        paths |= names
+    for previous, current, subject in replayed:
+        names = step_paths(root, previous, current, subject)
+        if names is None:
+            return None
+        paths |= names & edited
+    return paths
+
+
+def edits_inside_root(root: str, edited_files: list[str]) -> set[str]:
+    """Paths, relative to the repository, of the files this task edited inside it."""
+    base = safe_resolve(Path(root))
+    inside: set[str] = set()
+    for name in edited_files:
+        path = Path(name)
+        if not path.is_absolute():
+            inside.add(Path(os.path.normpath(name)).as_posix())
+            continue
+        resolved = safe_resolve(path)
+        if base is not None and resolved is not None and resolved.is_relative_to(base):
+            inside.add(resolved.relative_to(base).as_posix())
+    return inside
+
+
+def changed_paths(
+    before: TreeFingerprint,
+    after: TreeFingerprint,
+    edited_files: list[str] | None = None,
+) -> set[str]:
+    """The files this task changed: what it left uncommitted, what it committed and what it edited.
+
+    History that arrived while it ran (a pull, a merge, a checkout) is not the task's work. The
+    result is never larger than the old rule's, which counted every file between the two HEADs,
+    except for files the task itself edited and that are still changed.
+    """
+    dirty = dirty_changed_paths(before, after)
+    edited_here = frozenset(edits_inside_root(after.root, edited_files or []))
+    own_commits: set[str] = set()
+    if after.head and before.head != after.head:
+        if before.head:
+            in_range = git_names(
+                after.root, "diff", "--name-only", "-z", before.head, after.head
+            )
+            own = own_commit_paths(after.root, before.head, after.head, edited_here)
+            if in_range is None:
+                # git cannot list the range: the files of the own commits are all that is known
+                own_commits = own or set()
+            elif own is None:
+                # cannot tell who made the commits: count them all, as before
+                own_commits = in_range
+            else:
+                own_commits = in_range & own
+        else:
+            # the repository had no commit when the task began: all of its files are new work
+            own_commits = (
+                git_names(after.root, "ls-tree", "-r", "--name-only", "-z", after.head)
+                or set()
+            )
+    edited = {
+        path for path in edited_here if path in after.files or path in own_commits
+    }
+    return dirty | own_commits | edited
 
 
 def scratch_roots() -> tuple[Path, ...]:
@@ -1585,6 +1789,9 @@ class TurnActivity:
     last_edit_position: int = -1
     last_message_id: str | None = None
     readable: bool = True
+    # an async reviewer or test designer has been launched and its report is still on the way
+    pending_review_position: int = -1
+    design_pending: bool = False
 
 
 def _entry_content(entry: JsonObject) -> object:
@@ -1593,8 +1800,17 @@ def _entry_content(entry: JsonObject) -> object:
     return message.get("content") if isinstance(message, dict) else None
 
 
+def _is_automatic_origin(entry: JsonObject) -> bool:
+    """True for rows the harness wrote on a finished agent's behalf, never the user's typing."""
+    origin = entry.get("origin")
+    return isinstance(origin, dict) and origin.get("kind") in AUTOMATIC_ORIGIN_KINDS
+
+
 def _is_real_prompt(entry: JsonObject) -> bool:
     if entry.get("type") != "user" or entry.get("isSidechain") or entry.get("isMeta"):
+        return False
+    # an idle task notification is a plain user row (no isMeta) whose origin names it
+    if _is_automatic_origin(entry):
         return False
     content = _entry_content(entry)
     if isinstance(content, str):
@@ -1616,6 +1832,86 @@ def _result_text(block: JsonObject) -> str:
             if isinstance(part, dict) and isinstance(part.get("text"), str)
         )
     return ""
+
+
+def async_launch(entry: JsonObject, block: JsonObject) -> tuple[bool, str | None]:
+    """(is the instant "launched" stub of an async Agent call, the agent id when it is known).
+
+    `toolUseResult` belongs to the whole row, so it is trusted only when the row holds this one
+    result; the stub text is the fallback signal.
+    """
+    text = _result_text(block)
+    content = _entry_content(entry)
+    results = (
+        sum(
+            1 for b in content if isinstance(b, dict) and b.get("type") == "tool_result"
+        )
+        if isinstance(content, list)
+        else 0
+    )
+    meta = entry.get("toolUseResult") if results == 1 else None
+    flagged = isinstance(meta, dict) and meta.get("isAsync") is True
+    if not flagged and ASYNC_STUB_PATTERN.search(text) is None:
+        return False, None
+    agent_id = meta.get("agentId") if isinstance(meta, dict) else None
+    if isinstance(agent_id, str) and AGENT_ID_PATTERN.fullmatch(agent_id):
+        return True, agent_id
+    found = STUB_AGENT_ID_PATTERN.search(text)
+    return True, found.group(1) if found else None
+
+
+def _queued_message(entry: JsonObject) -> tuple[JsonObject, str] | None:
+    """(origin, text) of a message the harness queued for the model, in either row shape.
+
+    Queued while the model works: an `attachment` row of type `queued_command` that carries the
+    origin. Delivered while it is idle: a `user` row with the origin at the top.
+    """
+    if entry.get("isSidechain"):
+        return None
+    entry_type = entry.get("type")
+    if entry_type == "attachment":
+        attachment = entry.get("attachment")
+        if (
+            not isinstance(attachment, dict)
+            or attachment.get("type") != QUEUED_COMMAND_TYPE
+        ):
+            return None
+        origin, text = attachment.get("origin"), attachment.get("prompt")
+    elif entry_type == "user":
+        origin, text = entry.get("origin"), _entry_content(entry)
+    else:
+        return None
+    if isinstance(origin, dict) and isinstance(text, str):
+        return origin, text
+    return None
+
+
+def peer_report(entry: JsonObject) -> tuple[str, str] | None:
+    """(agent id, report text) when a subagent handed its report back; never from typed text."""
+    queued = _queued_message(entry)
+    if queued is None or queued[0].get("kind") != PEER_ORIGIN_KIND:
+        return None
+    sender = queued[0].get("from")
+    if isinstance(sender, str) and AGENT_ID_PATTERN.fullmatch(sender):
+        return sender, queued[1]
+    return None
+
+
+def finished_task(entry: JsonObject) -> str | None:
+    """The agent id of a task-notification: the agent has stopped, report or no report."""
+    queued = _queued_message(entry)
+    if queued is None or queued[0].get("kind") != NOTIFICATION_ORIGIN_KIND:
+        return None
+    found = TASK_ID_PATTERN.search(queued[1])
+    return found.group(1) if found else None
+
+
+def is_automatic_prompt(prompt: object) -> bool:
+    """True for a message the harness sent by itself, which must not start a new task."""
+    return (
+        isinstance(prompt, str)
+        and AUTOMATIC_PROMPT_PATTERN.match(prompt.strip()) is not None
+    )
 
 
 def _parse_transcript_lines(lines: list[bytes]) -> list[JsonObject]:
@@ -1696,17 +1992,14 @@ def is_project_work(path: str | None) -> bool:
     return resolved is None or not is_throwaway(resolved)
 
 
-def foreground_agent(block: JsonObject, tool_input: JsonObject) -> str | None:
-    """The subagent a foreground Agent call runs; None for anything else.
+def called_agent(block: JsonObject, tool_input: JsonObject) -> str | None:
+    """The subagent an Agent call runs; None for anything else.
 
-    A background call answers at once with "launched", which says nothing about the work.
+    An async call answers at once with "launched", which says nothing about the work; its
+    report counts only once it arrives (see `peer_report`).
     """
     subagent = tool_input.get("subagent_type")
-    if (
-        block.get("name") != "Agent"
-        or not isinstance(subagent, str)
-        or tool_input.get("run_in_background") is True
-    ):
+    if block.get("name") != "Agent" or not isinstance(subagent, str):
         return None
     return subagent
 
@@ -1721,6 +2014,9 @@ def summarise_turn(entries: list[JsonObject]) -> TurnActivity:
     reviewer_calls: dict[str, tuple[str, int]] = {}
     planner_ids: set[str] = set()
     designer_ids: set[str] = set()
+    background_ids: set[str] = set()
+    awaiting: dict[str, str] = {}  # agent id -> the call whose report is still to come
+    pending: set[str] = set()
     planned = False
     tests_designed = False
     reviews: list[ReviewCall] = []
@@ -1730,7 +2026,32 @@ def summarise_turn(entries: list[JsonObject]) -> TurnActivity:
     tool_calls = 0
     final_text = ""
     last_message_id: str | None = None
+
+    def apply_agent_result(call_id: str, text: str) -> None:
+        """A planner, test designer or reviewer has really answered: count its work."""
+        nonlocal planned, tests_designed
+        if call_id in reviewer_calls:
+            agent, called_at = reviewer_calls[call_id]
+            reviews.append(
+                ReviewCall(agent, last_verdict(text) != APPROVE_VERDICT, called_at)
+            )
+        planned = planned or call_id in planner_ids
+        tests_designed = tests_designed or (
+            call_id in designer_ids and DESIGN_MARKER_PATTERN.search(text) is not None
+        )
+
     for entry in entries[start:]:
+        report = peer_report(entry)
+        if report is not None:
+            call_id = awaiting.get(report[0])
+            if call_id is not None:
+                apply_agent_result(call_id, report[1])
+                pending.discard(call_id)
+            continue
+        stopped = finished_task(entry)
+        if stopped is not None:
+            pending.discard(awaiting.get(stopped, ""))  # it can no longer report
+            continue
         content = _entry_content(entry)
         if not isinstance(content, list):
             continue
@@ -1764,7 +2085,9 @@ def summarise_turn(entries: list[JsonObject]) -> TurnActivity:
                 tool_input: JsonObject = (
                     raw_input if isinstance(raw_input, dict) else {}
                 )
-                subagent = foreground_agent(block, tool_input)
+                subagent = called_agent(block, tool_input)
+                if tool_input.get("run_in_background") is True:
+                    background_ids.add(call_id)
                 if block.get("name") in FILE_EDIT_TOOLS:
                     edit_calls[call_id] = (edited_path(tool_input), position)
                 elif is_check_command(block.get("name"), tool_input):
@@ -1784,23 +2107,20 @@ def summarise_turn(entries: list[JsonObject]) -> TurnActivity:
                     failed_edits.add(result_id)  # denied or failed: nothing changed
                 if result_id in check_ids:
                     check_results.append((check_ids[result_id], succeeded))
-                if succeeded and result_id in reviewer_calls:
-                    verdict_text = _result_text(block)
-                    agent, called_at = reviewer_calls[result_id]
-                    reviews.append(
-                        ReviewCall(
-                            agent,
-                            last_verdict(verdict_text) != APPROVE_VERDICT,
-                            called_at,
-                        )
-                    )
-                if succeeded:
-                    planned = planned or result_id in planner_ids
-                    tests_designed = tests_designed or (
-                        result_id in designer_ids
-                        and DESIGN_MARKER_PATTERN.search(_result_text(block))
-                        is not None
-                    )
+                if not succeeded or not (
+                    result_id in reviewer_calls
+                    or result_id in planner_ids
+                    or result_id in designer_ids
+                ):
+                    continue
+                is_stub, agent_id = async_launch(entry, block)
+                if is_stub or result_id in background_ids:
+                    # "launched" says nothing about the work: wait for the agent's own report
+                    if agent_id is not None:
+                        awaiting[agent_id] = result_id
+                        pending.add(result_id)
+                else:
+                    apply_agent_result(result_id, _result_text(block))
     applied = [
         call
         for call_id, call in edit_calls.items()
@@ -1821,6 +2141,11 @@ def summarise_turn(entries: list[JsonObject]) -> TurnActivity:
         tests_designed,
         last_edit_position,
         last_message_id,
+        pending_review_position=max(
+            (reviewer_calls[c][1] for c in pending if c in reviewer_calls),
+            default=-1,
+        ),
+        design_pending=any(c in designer_ids for c in pending),
     )
 
 
@@ -1981,6 +2306,7 @@ def review_instruction(agent: str, after_changes_required: bool) -> str:
             "every confirmed blocker or major finding, "
             f"re-run the checks, then call the {agent} agent again on the updated diff"
             " with the task goal, the file list and the `git diff` (plus the content of new files)."
+            f" {REVIEW_SCOPE_NOTE}."
             f" The reviewer checks every scenario for a test ({SCENARIO_REVIEW_NOTE})."
             f" {VERDICT_REQUEST}"
         )
@@ -1988,6 +2314,7 @@ def review_instruction(agent: str, after_changes_required: bool) -> str:
         f"An Opus review is required before you finish. Call the {agent} agent with the task "
         "goal, the file list and the `git diff` (plus the content of new files). Fix every "
         "confirmed blocker or major finding and re-verify. "
+        f"{REVIEW_SCOPE_NOTE}. "
         f"The reviewer checks every scenario for a test ({SCENARIO_REVIEW_NOTE}). "
         f"{VERDICT_REQUEST}"
     )
@@ -2105,7 +2432,7 @@ def review_gate_decision(
     root: str | None = None
     if before is not None and after is not None:
         root = after.root
-        tracked = sorted(changed_paths(before, after))
+        tracked = sorted(changed_paths(before, after, activity.edited_files))
         elsewhere = edits_outside_root(root, activity.edited_files)
         paths = [*tracked, *(name for name in elsewhere if name not in tracked)]
         lines = (changed_line_estimate(root, tracked) if tracked else 0) + sum(
@@ -2136,6 +2463,22 @@ def review_gate_decision(
         or last_review.changes_required
         or last_review.position < activity.last_edit_position
     )
+    # an async agent that was launched after the last edit is still working on it: asking for a
+    # second one would only duplicate it, and its report starts the next turn anyway
+    review_pending = needs_review and (
+        activity.pending_review_position >= activity.last_edit_position
+        and activity.pending_review_position >= 0
+    )
+    design_pending = needs_design and activity.design_pending
+    if review_pending or design_pending:
+        log_sync_event(
+            "info",
+            "gate_waiting_for_agent",
+            review=review_pending,
+            design=design_pending,
+        )
+    needs_review = needs_review and not review_pending
+    needs_design = needs_design and not design_pending
     if not (secrets or needs_check or needs_review or needs_design):
         return secret_reminder(all_secrets)
     blocks = state.get("blocks", 0) if isinstance(state.get("blocks"), int) else 0
@@ -2444,7 +2787,10 @@ def run_prompt_start() -> int:
         except (ProfileError, OSError, ValueError, RecursionError) as err:
             log_sync_event("error", "off_notice_claim_failed", error=str(err))
     try:
-        if is_active():
+        if is_active() and is_automatic_prompt(payload.get("prompt")):
+            # an agent's report or a finished task is not a new task: keep its state and budget
+            log_sync_event("info", "prompt_start_skipped", reason="automatic_message")
+        elif is_active():
             now = datetime.now(timezone.utc).timestamp()
             level, reasons, saved = decide_triage(
                 payload.get("prompt"), prior_followup_state(payload), now
@@ -2467,8 +2813,9 @@ def run_prompt_start() -> int:
 def run_snapshot() -> int:
     """Legacy (1.5.0) UserPromptSubmit hook: snapshot only. Kept until `repair` upgrades it."""
     try:
-        if is_active():
-            take_snapshot(read_hook_payload())
+        payload = read_hook_payload()
+        if is_active() and not is_automatic_prompt(payload.get("prompt")):
+            take_snapshot(payload)
     except (ProfileError, OSError, ValueError, RecursionError) as err:
         log_sync_event("error", "snapshot_failed", error=str(err))
     return EXIT_OK
